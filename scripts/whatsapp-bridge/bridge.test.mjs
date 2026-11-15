@@ -509,3 +509,80 @@ test('the socket accepts every history batch, FULL included', async () => {
   const src = readFileSync(new URL('./bridge.js', import.meta.url), 'utf-8');
   assert.match(src, /syncFullHistory: true,[\s\S]{0,700}?shouldSyncHistoryMessage: \(\) => true,/);
 });
+
+// --- edited messages ---
+//
+// The parsing is unit-tested in bridge.native.test.mjs. What the upsert handler
+// does with an edit is not unit-testable (it needs a socket), so the three
+// decisions it makes are pinned at source level, like the fromMe line above.
+
+const captionEditFromContact = {
+  key: { remoteJid: '5511999990000@s.whatsapp.net', fromMe: false, id: 'EDIT1' },
+  pushName: 'Guide',
+  message: {
+    protocolMessage: {
+      key: { id: 'CARD1', remoteJid: '5511999990000@s.whatsapp.net', fromMe: false },
+      type: 14,
+      editedMessage: { imageMessage: { caption: 'Horário: *3:10 às 4:10 hrs*' } },
+    },
+  },
+  messageTimestamp: 1,
+};
+
+test('an edit is routed like any message of its chat, with the edited text as its body', () => {
+  const observed = processIncoming(captionEditFromContact, { mode: 'self-chat', observeNonSelf: true });
+  assert.equal(observed.action, 'forward');
+  assert.equal(observed.payload.observe_only, true);
+  assert.equal(observed.payload.body, 'Horário: *3:10 às 4:10 hrs*');
+  // Without the watcher a contact's message is still dropped, edit or not.
+  const dropped = processIncoming(captionEditFromContact, { mode: 'self-chat', observeNonSelf: false });
+  assert.deepEqual(dropped, { action: 'ignore', reason: 'self_chat_mode_rejects_non_self' });
+});
+
+test('the live handler delivers an edit to the hooks only, never as a prompt', () => {
+  // Bare, an edit in the owner's self-chat would run as a second prompt, and in
+  // bot mode an allowlisted contact could re-prompt by editing an old message.
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /const edit = event\.isEdit \? getMessageEdit\(msg\) : null;\s*if \(edit\) \{[\s\S]{0,3500}?observeOnly = true;\s*\}/);
+  // ...and it is decided before the "empty" skip that used to swallow it.
+  assert.ok(src.indexOf('const edit = event.isEdit ? getMessageEdit(msg) : null;') < src.indexOf("reason: 'empty',"));
+});
+
+test('the live handler drops the echo of an edit Hermes made to its own message', () => {
+  // A streamed reply is one message edited as it grows; each of those edits
+  // comes back as an upsert and must not be archived as a new message.
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /if \(msg\.key\.fromMe && recentlySentIds\.has\(edit\.targetId\)\) \{[\s\S]{0,300}?reason: 'agent_echo_edit'[\s\S]{0,200}?continue;/);
+});
+
+test('the live handler applies an edit only through the author check, with the real stores', () => {
+  // applyIncomingEdit (unit-tested in bridge.native.test.mjs) is the only thing
+  // that lets an edit change the message store or the quote cache. The handler
+  // must call it with both stores, the chat, and the identity resolver, and
+  // must not touch either store for an edit anywhere else.
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /const verdict = applyIncomingEdit\(\{\s*edit,\s*editMsg: msg,\s*chatId,\s*isGroup,\s*ownIds: botIds,\s*sameIdentity: sameWhatsAppIdentity,\s*messageStore,\s*quotedMediaCache,\s*\}\);/);
+  assert.equal(src.match(/applyIncomingEdit\(/g).length, 1);
+  assert.equal(src.includes('applyMessageEdit'), false, 'no path applies an edit without the check');
+  assert.equal(src.includes('edit.targetId, {'), false, 'and none writes a cache entry for an edit target');
+  // An ordinary message is remembered under its own id, with whose it is; an edit never is.
+  assert.match(src, /if \(!edit\) \{[\s\S]{0,300}?messageStore\.remember\(msg\);[\s\S]{0,700}?quotedMediaCache\.remember\(chatId, msg\.key\.id, \{[\s\S]{0,200}?senderId,\s*fromMe: Boolean\(msg\.key\.fromMe\),/);
+});
+
+test('the live handler refuses an edit that is not its author\'s, and flags one it cannot check', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  // Known original, wrong author or chat: neither applied nor delivered.
+  assert.match(src, /if \(!verdict\.ok && verdict\.reason !== 'unknown_original'\) \{[\s\S]{0,700}?continue;\s*\}/);
+  // Unknown original: delivered to the hooks, saying the author was not verified.
+  assert.match(src, /event\.editAuthorVerified = verdict\.ok;\s*observeOnly = true;/);
+});
+
+test('the identity comparison for edits is the allowlist\'s own phone/LID resolution', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /function sameWhatsAppIdentity\(a, b\) \{\s*const other = normalizeWhatsAppIdentifier\(b\);\s*return !!other && expandWhatsAppIdentifiers\(a, SESSION_DIR\)\.has\(other\);\s*\}/);
+});
+
+test('a backfilled edit carries the fields the archive files it under', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /\.\.\.\(edit \? \{ edited: true, original_message_id: edit\.targetId \} : \{\}\),/);
+});

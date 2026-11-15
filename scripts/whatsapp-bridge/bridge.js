@@ -32,12 +32,13 @@ import { fileURLToPath } from 'url';
 import qrcode from 'qrcode-terminal';
 import { createInterface } from 'node:readline/promises';
 import { attachPasskeyFlow, loadPasskeySigner } from './passkey_socket.js';
-import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, parseAllowedUsers } from './allowlist.js';
+import { expandWhatsAppIdentifiers, matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, normalizeWhatsAppIdentifier, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { DisconnectAction, classifyDisconnect, decideReconnect } from './reconnect_policy.js';
 import {
   addMentions,
+  applyIncomingEdit,
   buildPollPayload,
   createReconnectScheduler,
   createVersionResolver,
@@ -49,6 +50,7 @@ import {
   deliveryStatusEvent,
   extractBridgeEvent,
   getMessageContent,
+  getMessageEdit,
   inboundReadReceiptKeys,
   inferMediaType,
   mediaPayloadForFile,
@@ -264,6 +266,9 @@ function emitDebugEvent(payload) {
  * Returns '' if the message has no extractable text.
  */
 function extractText(msg) {
+  // An edit carries its new text inside a protocolMessage (see getMessageEdit).
+  const edit = getMessageEdit(msg);
+  if (edit) return edit.text;
   const messageContent = getMessageContent(msg);
   if (messageContent.conversation) return messageContent.conversation;
   if (messageContent.extendedTextMessage?.text) return messageContent.extendedTextMessage.text;
@@ -379,6 +384,14 @@ function buildLidMap() {
   return map;
 }
 let lidToPhone = buildLidMap();
+
+// Whether two ids that are not string-equal are one person (a phone id and
+// its @lid). The same mapping files the allowlist resolves through; read only
+// when the plain comparison has already failed.
+function sameWhatsAppIdentity(a, b) {
+  const other = normalizeWhatsAppIdentifier(b);
+  return !!other && expandWhatsAppIdentifiers(a, SESSION_DIR).has(other);
+}
 
 const logger = pino({ level: 'warn' });
 
@@ -1282,6 +1295,65 @@ async function startSocket() {
       });
       event.fromOwner = fromOwner;
 
+      // An edit (new text, or a new caption on an image) arrives as its own
+      // stanza with no body of its own, and used to fall into the "empty"
+      // skip below: whoever edits a message after sending it was never heard.
+      // It is delivered to the hooks and to nothing else. Forwarded bare, an
+      // edit in the owner's self-chat would run as a second prompt, and in bot
+      // mode a contact could re-prompt the agent by editing an old message.
+      const edit = event.isEdit ? getMessageEdit(msg) : null;
+      if (edit) {
+        // Hermes edits its own messages (a streamed reply is one message,
+        // edited as it grows). Those are not news to anyone.
+        if (msg.key.fromMe && recentlySentIds.has(edit.targetId)) {
+          emitDebugEvent({
+            stage: 'ignored',
+            reason: 'agent_echo_edit',
+            chatId: redactWhatsAppId(chatId),
+            messageId: msg.key.id,
+          });
+          continue;
+        }
+        // The id an edit names is a claim by its sender. Only the author of a
+        // message, in the chat it was sent in, may change it: otherwise any
+        // group member could rewrite what someone else said, here and in
+        // everything fed from here (see verifyMessageEdit in bridge_helpers).
+        //
+        // A verified edit is applied here to the stored copy of the message it
+        // changes and to that message's quote-cache entry, so a later reply
+        // quotes what it says now. The edit itself is never stored: it is not
+        // a message to quote.
+        const verdict = applyIncomingEdit({
+          edit,
+          editMsg: msg,
+          chatId,
+          isGroup,
+          ownIds: botIds,
+          sameIdentity: sameWhatsAppIdentity,
+          messageStore,
+          quotedMediaCache,
+        });
+        if (!verdict.ok && verdict.reason !== 'unknown_original') {
+          // Known message, not this sender's to edit. WhatsApp's own clients
+          // do not show such an edit; it is not applied and not delivered.
+          console.warn(`[bridge] edit refused (${verdict.reason}): chat=${redactWhatsAppId(chatId)} sender=${redactWhatsAppId(senderId)}`);
+          emitDebugEvent({
+            stage: 'ignored',
+            reason: `edit_${verdict.reason}`,
+            chatId: redactWhatsAppId(chatId),
+            senderId: redactWhatsAppId(senderId),
+            messageId: msg.key.id,
+          });
+          continue;
+        }
+        // An original this bridge no longer holds (a restart, or more than 512
+        // messages ago) cannot be checked here. The edit is still delivered,
+        // marked as unverified and applied to nothing in the bridge: whoever
+        // keeps the full history has the original's sender and must compare.
+        event.editAuthorVerified = verdict.ok;
+        observeOnly = true;
+      }
+
       // Ignore Hermes' own reply messages in self-chat mode to avoid loops.
       if (msg.key.fromMe && ((REPLY_PREFIX && event.body.startsWith(REPLY_PREFIX)) || recentlySentIds.has(msg.key.id))) {
         if (WHATSAPP_DEBUG) {
@@ -1307,16 +1379,24 @@ async function startSocket() {
         continue;
       }
 
-      messageStore.remember(msg);
-      // Remember this message's already-downloaded media/text so a later
-      // reply to it (even uncaptioned media) can resolve the original
-      // content instead of seeing only a stripped-down quoted-message stub.
-      quotedMediaCache.remember(chatId, msg.key.id, {
-        body: event.body,
-        hasMedia: event.hasMedia,
-        mediaType: event.mediaType,
-        mediaUrls: event.mediaUrls,
-      });
+      if (!edit) {
+        // (An edit was applied above, to the message it changes, and is not
+        // remembered as a message of its own.)
+        messageStore.remember(msg);
+        // Remember this message's already-downloaded media/text so a later
+        // reply to it (even uncaptioned media) can resolve the original
+        // content instead of seeing only a stripped-down quoted-message stub.
+        // senderId/fromMe say whose message it is: an edit may only rewrite
+        // the entry of a message by the same author.
+        quotedMediaCache.remember(chatId, msg.key.id, {
+          body: event.body,
+          hasMedia: event.hasMedia,
+          mediaType: event.mediaType,
+          mediaUrls: event.mediaUrls,
+          senderId,
+          fromMe: Boolean(msg.key.fromMe),
+        });
+      }
       // Watcher: tag observe-eligible messages so the Python side archives
       // them without engaging the agent. extractBridgeEvent (above) already
       // produced every field the watcher reads; observe_only is the only
@@ -1895,6 +1975,9 @@ function buildBackfillRecord(msg) {
   const senderId = msg.key?.participant || chatId;
   const body = extractText(msg);
   const messageContent = getMessageContent(msg);
+  // History keeps an edit as its own entry too; without these two fields the
+  // archive got a text record with an empty body and no link to its message.
+  const edit = getMessageEdit(msg);
   // Determine kind from message content (no download — placeholders only)
   let kind = 'text';
   let mediaRef = null;
@@ -1956,6 +2039,7 @@ function buildBackfillRecord(msg) {
     isGroup,
     observe_only: false,
     hermes_origin: false,
+    ...(edit ? { edited: true, original_message_id: edit.targetId } : {}),
   };
 }
 

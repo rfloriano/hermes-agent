@@ -32,11 +32,200 @@ function unwrapMessageEnvelopes(content) {
       cur.ephemeralMessage?.message ??
       cur.viewOnceMessage?.message ??
       cur.viewOnceMessageV2?.message ??
-      cur.documentWithCaptionMessage?.message;
+      cur.documentWithCaptionMessage?.message ??
+      // WhatsApp also wraps an edit in this envelope (the edit itself is the
+      // protocolMessage inside; see getMessageEdit).
+      cur.editedMessage?.message;
     if (next === undefined) break;
     cur = next;
   }
   return cur;
+}
+
+// proto.Message.ProtocolMessage.Type.MESSAGE_EDIT. A JSON dump of a message
+// (history exports) carries the enum by name instead.
+const MESSAGE_EDIT_TYPE = 14;
+
+function plainTextOf(content) {
+  if (!content || typeof content !== 'object') return '';
+  if (content.conversation) return content.conversation;
+  if (content.extendedTextMessage?.text) return content.extendedTextMessage.text;
+  if (content.imageMessage?.caption) return content.imageMessage.caption;
+  if (content.videoMessage?.caption) return content.videoMessage.caption;
+  if (content.documentMessage?.caption) return content.documentMessage.caption;
+  return '';
+}
+
+/**
+ * An edit of an earlier message (its text, or the caption of its image, video
+ * or document), or null when `msg` is anything else.
+ *
+ * WhatsApp does not resend the message: it sends a NEW stanza whose content is
+ * `protocolMessage { type: MESSAGE_EDIT, key: <the edited message>,
+ * editedMessage: <the new content> }`, sometimes inside an `editedMessage`
+ * envelope. Baileys upserts that stanza like any other, and since it has no
+ * text or media of its own every reader here saw an empty message and dropped
+ * it. A caption edit carries the new caption and no media to download.
+ *
+ * Returns { targetId, targetChat, text, content }: the id of the message being
+ * edited, the chat the edit says that message is in (null when it names none),
+ * its new text, and the edited content with its envelopes peeled.
+ *
+ * NOTHING HERE SAYS THE SENDER MAY EDIT THAT MESSAGE. The target id is a claim
+ * made by whoever sent the stanza: see verifyMessageEdit.
+ */
+export function getMessageEdit(msg) {
+  const protocol = unwrapMessageEnvelopes(msg?.message || {})?.protocolMessage;
+  if (!protocol || !protocol.editedMessage) return null;
+  if (protocol.type !== MESSAGE_EDIT_TYPE && protocol.type !== 'MESSAGE_EDIT') return null;
+  const targetId = protocol.key?.id;
+  if (!targetId) return null;
+  const content = unwrapMessageEnvelopes(protocol.editedMessage) || {};
+  return { targetId, targetChat: protocol.key?.remoteJid || null, text: plainTextOf(content), content };
+}
+
+/**
+ * Whether the stanza `editMsg` may change the stored message `original`.
+ *
+ * An edit names its target by id, and that id is whatever the sender typed
+ * into the stanza. Applied on the id alone, any member of a group could send
+ * an edit naming someone else's message and rewrite what this bridge, its
+ * quote cache and everything downstream believe that person said. WhatsApp's
+ * own clients refuse such an edit; so does this.
+ *
+ * It passes only when all of these hold:
+ *   - the original is known (a message this bridge stored);
+ *   - the original is in THIS chat. A many-author chat's id (group, broadcast
+ *     list, channel) must be equal; a DM may be the other id of the same
+ *     person (phone and @lid), per `sameIdentity`;
+ *   - a chat named inside the edit agrees. That key is written from the
+ *     sender's side: in a group it is the group, in a DM it is the chat as the
+ *     SENDER sees it, i.e. one of our own ids for an inbound edit;
+ *   - the author is the same: fromMe equal on both, and the same participant
+ *     (either id of that person) whenever either message names one. In a
+ *     many-author chat both must name one: `@g.us`, `@broadcast` (the Status
+ *     feed included) and `@newsletter` all carry many writers under one id.
+ *
+ * `sameIdentity(a, b)` receives two normalised ids that are not string-equal
+ * and says whether they are one person; the default says no.
+ *
+ * Returns { ok: true } or { ok: false, reason }, reason one of
+ * 'unknown_original', 'other_chat', 'names_other_chat', 'other_author'.
+ * 'unknown_original' means "cannot tell" (the store is small and in memory);
+ * the other three mean the edit is not its author's.
+ */
+export function verifyMessageEdit({ original, editMsg, edit, chatId, isGroup = false, ownIds = [], sameIdentity } = {}) {
+  const same = (a, b) => {
+    const x = normalizeWhatsAppId(a || '');
+    const y = normalizeWhatsAppId(b || '');
+    if (!x || !y) return false;
+    return x === y || (typeof sameIdentity === 'function' && !!sameIdentity(x, y));
+  };
+  const anySame = (as, bs) => as.some(a => bs.some(b => same(a, b)));
+  const exact = (a, b) => !!a && normalizeWhatsAppId(a) === normalizeWhatsAppId(b || '');
+
+  if (!original?.key || !editMsg?.key || !edit) return { ok: false, reason: 'unknown_original' };
+
+  // Many authors under one chat id: a group, a broadcast list (the Status feed
+  // among them) and a channel. Decided from the chat id itself as well as the
+  // caller's flag, so a caller that only knows "@g.us" cannot widen it.
+  const manyAuthors = isGroup || isMultiAuthorChat(chatId) || isMultiAuthorChat(original.key.remoteJid);
+
+  const originalChats = [original.key.remoteJid, original.key.remoteJidAlt];
+  const inThisChat = manyAuthors ? exact(original.key.remoteJid, chatId) : anySame(originalChats, [chatId]);
+  if (!inThisChat) return { ok: false, reason: 'other_chat' };
+
+  const editFromMe = Boolean(editMsg.key.fromMe);
+  if (edit.targetChat) {
+    const namesThisChat = manyAuthors ? exact(edit.targetChat, chatId) : same(edit.targetChat, chatId);
+    const namesUs = !manyAuthors && !editFromMe && anySame([edit.targetChat], ownIds);
+    if (!namesThisChat && !namesUs) return { ok: false, reason: 'names_other_chat' };
+  }
+
+  if (Boolean(original.key.fromMe) !== editFromMe) return { ok: false, reason: 'other_author' };
+  if (!editFromMe) {
+    // The participant is who wrote it. It is compared whenever either side
+    // carries one, whatever the chat type; in a many-author chat it is
+    // required on both, so a missing one is a refusal, never a pass. Only a
+    // plain DM, where neither side names a participant, has a single possible
+    // author per direction.
+    const wrote = [original.key.participant, original.key.participantAlt].filter(Boolean);
+    const edits = [editMsg.key.participant, editMsg.key.participantAlt].filter(Boolean);
+    if ((manyAuthors || wrote.length || edits.length) && !anySame(wrote, edits)) {
+      return { ok: false, reason: 'other_author' };
+    }
+  }
+  return { ok: true };
+}
+
+/** A chat id under which more than one person writes: group, broadcast list (status included), channel. */
+export function isMultiAuthorChat(chatId) {
+  const id = String(chatId || '');
+  return id.endsWith('@g.us') || id.endsWith('@broadcast') || id.endsWith('@newsletter');
+}
+
+/**
+ * Judge an incoming edit and, only when its author is verified, apply it to
+ * the two places the bridge keeps a message: the store a quoted reply is built
+ * from, and the quote cache. Returns verifyMessageEdit's verdict.
+ *
+ * The edit is not stored as a message of its own: the message it changes is
+ * what gets quoted and replied to. An edit that fails the check changes
+ * nothing, and no cache entry is ever created by an edit.
+ */
+export function applyIncomingEdit({ edit, editMsg, chatId, isGroup = false, ownIds = [], sameIdentity, messageStore, quotedMediaCache } = {}) {
+  const original = edit ? messageStore?.get(edit.targetId) : null;
+  const verdict = verifyMessageEdit({ original, editMsg, edit, chatId, isGroup, ownIds, sameIdentity });
+  if (!verdict.ok) return verdict;
+  messageStore.remember(applyMessageEdit(original, edit));
+  const cached = quotedMediaCache?.get(chatId, edit.targetId);
+  const author = { senderId: editMsg.key.participant || chatId, fromMe: editMsg.key.fromMe };
+  if (cacheEntryIsBy(cached, author, sameIdentity)) {
+    quotedMediaCache.remember(chatId, edit.targetId, { ...cached, body: edit.text });
+  }
+  return verdict;
+}
+
+/**
+ * Whether a quoted-media cache entry was written from a message by this
+ * author. Entries carry the sender they were cached for; one without it is
+ * treated as someone else's.
+ */
+export function cacheEntryIsBy(entry, { senderId, fromMe }, sameIdentity) {
+  if (!entry || typeof entry.fromMe !== 'boolean' || !entry.senderId) return false;
+  if (entry.fromMe !== Boolean(fromMe)) return false;
+  const x = normalizeWhatsAppId(entry.senderId);
+  const y = normalizeWhatsAppId(senderId || '');
+  if (!x || !y) return false;
+  return x === y || (typeof sameIdentity === 'function' && !!sameIdentity(x, y));
+}
+
+/**
+ * The stored copy of a message with an edit applied: same key, same media,
+ * new text or caption. The store is what a later quoted reply is built from
+ * (buildTextSendPayload), so without this a reply to an edited message quotes
+ * the text it had before the edit. An edit that does not fit the stored
+ * message's kind leaves it untouched.
+ */
+export function applyMessageEdit(original, edit) {
+  if (!original?.message || !edit || typeof edit.text !== 'string') return original;
+  const rewrite = (content, depth) => {
+    if (!content || typeof content !== 'object' || depth > 8) return content;
+    for (const envelope of ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'documentWithCaptionMessage', 'editedMessage']) {
+      if (content[envelope]?.message !== undefined) {
+        return { ...content, [envelope]: { ...content[envelope], message: rewrite(content[envelope].message, depth + 1) } };
+      }
+    }
+    for (const kind of ['imageMessage', 'videoMessage', 'documentMessage']) {
+      if (content[kind]) return { ...content, [kind]: { ...content[kind], caption: edit.text } };
+    }
+    if (content.extendedTextMessage) {
+      return { ...content, extendedTextMessage: { ...content.extendedTextMessage, text: edit.text } };
+    }
+    if (typeof content.conversation === 'string') return { ...content, conversation: edit.text };
+    return content;
+  };
+  return { ...original, message: rewrite(original.message, 0) };
 }
 
 export function getMessageContent(msg) {
@@ -376,7 +565,10 @@ export async function extractBridgeEvent({
   cacheDirs = {},
   lookupQuotedMedia,
 }) {
-  const messageContent = getMessageContent(msg);
+  // An edit is read from the content it carries, never downloaded: a caption
+  // edit names the media kind but brings no file.
+  const edit = getMessageEdit(msg);
+  const messageContent = edit ? edit.content : getMessageContent(msg);
   const contextInfo = getContextInfo(messageContent);
   const mentionedIds = Array.from(new Set((contextInfo?.mentionedJid || []).map(normalizeWhatsAppId).filter(Boolean)));
   const quotedMessageId = contextInfo?.stanzaId || null;
@@ -449,7 +641,10 @@ export async function extractBridgeEvent({
     }
   };
 
-  if (messageContent.conversation) {
+  if (edit) {
+    body = edit.text;
+    nativeType = 'protocolMessage';
+  } else if (messageContent.conversation) {
     body = messageContent.conversation;
     nativeType = 'conversation';
   } else if (messageContent.extendedTextMessage?.text) {
@@ -592,6 +787,9 @@ export async function extractBridgeEvent({
       fromMe: Boolean(msg.key.fromMe),
     },
     timestamp: msg.messageTimestamp,
+    // Present only on an edit, so every other event keeps its exact shape:
+    // messageId is the edit's own id, editedMessageId the message it changes.
+    ...(edit ? { isEdit: true, editedMessageId: edit.targetId } : {}),
   };
 }
 

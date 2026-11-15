@@ -14,14 +14,21 @@ import { getAggregateVotesInPollMessage } from '@whiskeysockets/baileys';
 
 import {
   addMentions,
+  applyIncomingEdit,
+  applyMessageEdit,
   buildPollPayload,
   buildTextSendPayload,
+  cacheEntryIsBy,
   createBoundedMessageStore,
+  createQuotedMediaCache,
   extractBridgeEvent,
+  getMessageEdit,
   inboundReadReceiptKeys,
+  isMultiAuthorChat,
   mediaPayloadForFile,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
+  verifyMessageEdit,
 } from './bridge_helpers.js';
 
 // -- inbound read receipts ------------------------------------------------
@@ -624,6 +631,405 @@ import {
   assert.equal(event.hasQuotedMessage, true);
   assert.equal(event.quotedText, 'Example appointment at 11:40');
   console.log('  ✓ nested envelopes: quote text resolves through both layers');
+}
+
+// -- edited messages ------------------------------------------------------
+//
+// The shape is what Baileys upserts for an edit: a new stanza whose content is
+// protocolMessage { type: 14, key: <the edited message>, editedMessage }. The
+// captions are the layout a guide service uses for a booking card, where the
+// time only ever arrives as an edit of the image's caption.
+{
+  const chatId = '15551234567@s.whatsapp.net';
+  const caption = '*The Barnstormer*\nMapa: *54*\nHorário: *3:10 às 4:10 hrs*';
+  const captionEdit = {
+    key: { id: 'edit-stanza-1', remoteJid: chatId, fromMe: false },
+    messageTimestamp: 1771350000,
+    pushName: 'Guide',
+    message: {
+      protocolMessage: {
+        key: { id: 'card-1', remoteJid: chatId, fromMe: false },
+        type: 14,
+        editedMessage: { imageMessage: { caption, mimetype: 'image/jpeg' } },
+        timestampMs: 1771350000000,
+      },
+    },
+  };
+
+  assert.deepEqual(getMessageEdit(captionEdit), {
+    targetId: 'card-1',
+    targetChat: chatId,
+    text: caption,
+    content: { imageMessage: { caption, mimetype: 'image/jpeg' } },
+  });
+
+  let downloads = 0;
+  const event = await extractBridgeEvent({
+    msg: captionEdit,
+    chatId,
+    senderId: chatId,
+    senderNumber: '15551234567',
+    downloadMedia: async () => { downloads += 1; return Buffer.from('x'); },
+  });
+  assert.equal(event.isEdit, true);
+  assert.equal(event.editedMessageId, 'card-1');
+  assert.equal(event.messageId, 'edit-stanza-1', 'the event keeps its own id; the target travels beside it');
+  assert.equal(event.body, caption);
+  assert.equal(event.hasMedia, false, 'a caption edit brings no file');
+  assert.equal(event.mediaType, '');
+  assert.deepEqual(event.mediaUrls, []);
+  assert.equal(downloads, 0, 'and nothing is downloaded for it');
+  assert.equal(event.timestamp, 1771350000);
+  console.log('  ✓ an edited image caption is an event with the new text and the id it edits');
+}
+
+{
+  const chatId = '15551234567@s.whatsapp.net';
+  // The same edit inside the editedMessage envelope, the enum by name (a JSON
+  // dump of history), and a plain text edit.
+  const wrapped = {
+    key: { id: 'edit-stanza-2', remoteJid: chatId, fromMe: false },
+    message: {
+      editedMessage: {
+        message: {
+          protocolMessage: {
+            key: { id: 'text-1' },
+            type: 'MESSAGE_EDIT',
+            editedMessage: { extendedTextMessage: { text: 'às 15h, não 14h' } },
+          },
+        },
+      },
+    },
+  };
+  assert.deepEqual(getMessageEdit(wrapped), {
+    targetId: 'text-1',
+    targetChat: null,
+    text: 'às 15h, não 14h',
+    content: { extendedTextMessage: { text: 'às 15h, não 14h' } },
+  });
+  const event = await extractBridgeEvent({ msg: wrapped, chatId, senderId: chatId, senderNumber: '15551234567' });
+  assert.equal(event.isEdit, true);
+  assert.equal(event.editedMessageId, 'text-1');
+  assert.equal(event.body, 'às 15h, não 14h');
+  console.log('  ✓ an enveloped edit and an edit named by its enum resolve the same way');
+}
+
+{
+  const chatId = '15551234567@s.whatsapp.net';
+  // Everything that is NOT an edit keeps its exact shape: no isEdit key at all.
+  const plain = await extractBridgeEvent({
+    msg: { key: { id: 'plain-1', remoteJid: chatId, fromMe: false }, message: { conversation: 'oi' } },
+    chatId,
+    senderId: chatId,
+    senderNumber: '15551234567',
+  });
+  assert.equal('isEdit' in plain, false);
+  assert.equal('editedMessageId' in plain, false);
+
+  for (const notAnEdit of [
+    { message: { conversation: 'oi' } },
+    { message: { protocolMessage: { type: 0, key: { id: 'revoked-1' } } } },                      // a delete
+    { message: { protocolMessage: { type: 14, editedMessage: { conversation: 'x' } } } },          // no target
+    { message: { protocolMessage: { type: 14, key: { id: 'x' } } } },                              // no content
+    { message: null },
+    {},
+    null,
+  ]) {
+    assert.equal(getMessageEdit(notAnEdit), null);
+  }
+  console.log('  ✓ only a MESSAGE_EDIT with a target and a content counts as an edit');
+}
+
+{
+  // The stored copy of the edited message takes the new text, so a later
+  // quoted reply to it quotes what it says now, with the media it always had.
+  const image = {
+    key: { id: 'card-1', remoteJid: '15551234567@s.whatsapp.net', fromMe: false },
+    message: { imageMessage: { caption: 'Horário: *9:00 às 10:00 hrs*', mimetype: 'image/jpeg', url: 'https://cdn.example/x' } },
+  };
+  const edited = applyMessageEdit(image, { targetId: 'card-1', text: 'Horário: *3:10 às 4:10 hrs*' });
+  assert.equal(edited.key, image.key);
+  assert.equal(edited.message.imageMessage.caption, 'Horário: *3:10 às 4:10 hrs*');
+  assert.equal(edited.message.imageMessage.url, 'https://cdn.example/x');
+  assert.equal(image.message.imageMessage.caption, 'Horário: *9:00 às 10:00 hrs*', 'the original object is not mutated');
+
+  const ephemeralText = { key: { id: 't' }, message: { ephemeralMessage: { message: { extendedTextMessage: { text: 'old', contextInfo: { stanzaId: 'q' } } } } } };
+  const editedText = applyMessageEdit(ephemeralText, { text: 'new' });
+  assert.equal(editedText.message.ephemeralMessage.message.extendedTextMessage.text, 'new');
+  assert.equal(editedText.message.ephemeralMessage.message.extendedTextMessage.contextInfo.stanzaId, 'q');
+
+  assert.equal(applyMessageEdit({ key: { id: 'c' }, message: { conversation: 'old' } }, { text: 'new' }).message.conversation, 'new');
+  const sticker = { key: { id: 's' }, message: { stickerMessage: { mimetype: 'image/webp' } } };
+  assert.deepEqual(applyMessageEdit(sticker, { text: 'new' }), sticker);
+  assert.equal(applyMessageEdit(null, { text: 'new' }), null);
+
+  const store = createBoundedMessageStore(4);
+  store.remember(image);
+  store.remember(applyMessageEdit(store.get('card-1'), { text: 'Horário: *3:10 às 4:10 hrs*' }));
+  const { options } = buildTextSendPayload('Entramos', { replyTo: 'card-1', messageStore: store });
+  assert.equal(options.quoted.key.id, 'card-1');
+  assert.equal(options.quoted.message.imageMessage.caption, 'Horário: *3:10 às 4:10 hrs*');
+  console.log('  ✓ a reply to an edited message quotes its edited text');
+}
+
+// -- who may edit a message -----------------------------------------------
+//
+// The id an edit names is a claim by whoever sent it. These are the cases the
+// upsert handler decides on: only the author, in the chat the message was sent
+// in, changes it.
+{
+  const group = '120363001234567890@g.us';
+  const alice = '15550001111@s.whatsapp.net';
+  const mallory = '15550002222@s.whatsapp.net';
+  const aliceLid = '99990001111@lid';
+  const me = ['5521900000000@s.whatsapp.net', '77770000000@lid'];
+  // One person, two ids: the bridge resolves this through its mapping files.
+  const sameIdentity = (a, b) => [a, b].sort().join() === [alice, aliceLid].sort().join();
+
+  const groupOriginal = { key: { id: 'm1', remoteJid: group, participant: alice, fromMe: false }, message: { conversation: 'chego às 10h' } };
+  const editBy = (participant, { remoteJid = group, targetChat = group, fromMe = false } = {}) => {
+    const msg = {
+      key: { id: 'e1', remoteJid, participant, fromMe },
+      message: { protocolMessage: { type: 14, key: { id: 'm1', ...(targetChat ? { remoteJid: targetChat } : {}) }, editedMessage: { conversation: 'chego às 23h' } } },
+    };
+    return { editMsg: msg, edit: getMessageEdit(msg) };
+  };
+  const check = (original, e, extra = {}) => verifyMessageEdit({ original, ...e, chatId: e.editMsg.key.remoteJid, isGroup: e.editMsg.key.remoteJid.endsWith('@g.us'), ownIds: me, sameIdentity, ...extra });
+
+  // The author edits her own message: text...
+  assert.deepEqual(check(groupOriginal, editBy(alice)), { ok: true });
+  // ...under her other id too.
+  assert.deepEqual(check(groupOriginal, editBy(aliceLid)), { ok: true });
+  assert.deepEqual(check({ ...groupOriginal, key: { ...groupOriginal.key, participant: aliceLid, participantAlt: alice } }, editBy(alice), { sameIdentity: undefined }), { ok: true });
+
+  // Another member of the group names Alice's message: refused.
+  assert.deepEqual(check(groupOriginal, editBy(mallory)), { ok: false, reason: 'other_author' });
+  // Without an identity resolver, a different id is a different person.
+  assert.deepEqual(check(groupOriginal, editBy(aliceLid), { sameIdentity: undefined }), { ok: false, reason: 'other_author' });
+  // A group edit with no participant at all is nobody's.
+  assert.deepEqual(check(groupOriginal, editBy(undefined)), { ok: false, reason: 'other_author' });
+  // The owner cannot "edit" a contact's message, nor a contact the owner's.
+  assert.deepEqual(check(groupOriginal, editBy(undefined, { fromMe: true })), { ok: false, reason: 'other_author' });
+  assert.deepEqual(check({ key: { id: 'm1', remoteJid: group, fromMe: true }, message: { conversation: 'x' } }, editBy(alice)), { ok: false, reason: 'other_author' });
+
+  // The same id, known from ANOTHER chat: an edit sent in this one does not reach it.
+  const elsewhere = '120363009999999999@g.us';
+  assert.deepEqual(check(groupOriginal, editBy(alice, { remoteJid: elsewhere, targetChat: elsewhere })), { ok: false, reason: 'other_chat' });
+  // Sent here, by the author, but naming another chat as the target's.
+  assert.deepEqual(check(groupOriginal, editBy(alice, { targetChat: elsewhere })), { ok: false, reason: 'names_other_chat' });
+  // An edit that names no chat is judged on the stored message alone.
+  assert.deepEqual(check(groupOriginal, editBy(alice, { targetChat: null })), { ok: true });
+
+  // A message this bridge does not hold cannot be judged.
+  assert.deepEqual(check(null, editBy(alice)), { ok: false, reason: 'unknown_original' });
+  assert.deepEqual(check(undefined, editBy(alice)), { ok: false, reason: 'unknown_original' });
+  console.log('  ✓ in a group only the author of a message, in that group, may edit it');
+}
+
+{
+  const guide = '5511999990000@s.whatsapp.net';
+  const guideLid = '147000000000000@lid';
+  const stranger = '5511888880000@s.whatsapp.net';
+  const me = ['5521900000000@s.whatsapp.net', '77770000000@lid'];
+  const sameIdentity = (a, b) => [a, b].sort().join() === [guide, guideLid].sort().join();
+  const card = { key: { id: 'card-1', remoteJid: guide, fromMe: false }, message: { imageMessage: { caption: 'Horário: *9:00 às 10:00 hrs*' } } };
+  const captionEdit = ({ chat = guide, targetChat, fromMe = false } = {}) => {
+    const msg = {
+      key: { id: 'e2', remoteJid: chat, fromMe },
+      message: { protocolMessage: { type: 14, key: { id: 'card-1', ...(targetChat ? { remoteJid: targetChat } : {}) }, editedMessage: { imageMessage: { caption: 'Horário: *3:10 às 4:10 hrs*' } } } },
+    };
+    return { editMsg: msg, edit: getMessageEdit(msg), chatId: chat, isGroup: false, ownIds: me, sameIdentity };
+  };
+
+  // The contact edits the caption of her own image. The key inside an edit is
+  // written from the SENDER's side, so in a DM it names us, in either id.
+  assert.deepEqual(verifyMessageEdit({ original: card, ...captionEdit({ targetChat: me[0] }) }), { ok: true });
+  assert.deepEqual(verifyMessageEdit({ original: card, ...captionEdit({ targetChat: me[1] }) }), { ok: true });
+  assert.deepEqual(verifyMessageEdit({ original: card, ...captionEdit({ targetChat: guide }) }), { ok: true });
+  assert.deepEqual(verifyMessageEdit({ original: card, ...captionEdit() }), { ok: true });
+  // The same contact, arriving under her other id.
+  assert.deepEqual(verifyMessageEdit({ original: card, ...captionEdit({ chat: guideLid }) }), { ok: true });
+
+  // A different contact's DM carrying the card's id: another chat.
+  assert.deepEqual(verifyMessageEdit({ original: card, ...captionEdit({ chat: stranger }) }), { ok: false, reason: 'other_chat' });
+  // An edit that names a third party's chat.
+  assert.deepEqual(verifyMessageEdit({ original: card, ...captionEdit({ targetChat: stranger }) }), { ok: false, reason: 'names_other_chat' });
+  // Our own edit (from the phone) of HER message.
+  assert.deepEqual(verifyMessageEdit({ original: card, ...captionEdit({ fromMe: true }) }), { ok: false, reason: 'other_author' });
+  // Our own edit of our own message names the chat as we see it.
+  const mine = { key: { id: 'card-1', remoteJid: guide, fromMe: true }, message: { conversation: 'x' } };
+  assert.deepEqual(verifyMessageEdit({ original: mine, ...captionEdit({ fromMe: true, targetChat: guide }) }), { ok: true });
+  assert.deepEqual(verifyMessageEdit({ original: mine, ...captionEdit({ fromMe: true, targetChat: me[0] }) }), { ok: false, reason: 'names_other_chat' });
+  console.log('  ✓ in a DM the contact edits her own messages, and nobody else\'s');
+}
+
+{
+  // A group is not the only chat with many writers under one id. The Status
+  // feed, a broadcast list and a channel are too, and none of them ends in
+  // @g.us: the participant decides there as well, flag or no flag.
+  const alice = '15550001111@s.whatsapp.net';
+  const mallory = '15550002222@s.whatsapp.net';
+  const aliceLid = '99990001111@lid';
+  const sameIdentity = (a, b) => [a, b].sort().join() === [alice, aliceLid].sort().join();
+  assert.equal(isMultiAuthorChat('120363001234567890@g.us'), true);
+  assert.equal(isMultiAuthorChat('status@broadcast'), true);
+  assert.equal(isMultiAuthorChat('1700000000@broadcast'), true);
+  assert.equal(isMultiAuthorChat('120363000000000001@newsletter'), true);
+  assert.equal(isMultiAuthorChat(alice), false);
+  assert.equal(isMultiAuthorChat(aliceLid), false);
+  assert.equal(isMultiAuthorChat(''), false);
+
+  for (const chat of ['status@broadcast', '1700000000@broadcast', '120363000000000001@newsletter']) {
+    const original = { key: { id: 'p1', remoteJid: chat, participant: alice, fromMe: false }, message: { conversation: 'promoção até sexta' } };
+    const attempt = (participant, extra = {}) => {
+      const editMsg = {
+        key: { id: 'e1', remoteJid: chat, fromMe: false, ...(participant ? { participant } : {}) },
+        message: { protocolMessage: { type: 14, key: { id: 'p1', remoteJid: chat }, editedMessage: { conversation: 'promoção acabou' } } },
+      };
+      // isGroup false, as the upsert handler computes it for these chats.
+      return verifyMessageEdit({ original, editMsg, edit: getMessageEdit(editMsg), chatId: chat, isGroup: false, ownIds: [], sameIdentity, ...extra });
+    };
+    assert.deepEqual(attempt(alice), { ok: true }, chat);
+    assert.deepEqual(attempt(aliceLid), { ok: true }, chat);
+    // Another author of the same feed names Alice's post.
+    assert.deepEqual(attempt(mallory), { ok: false, reason: 'other_author' }, chat);
+    // No participant on the edit: a refusal there, not a pass.
+    assert.deepEqual(attempt(undefined), { ok: false, reason: 'other_author' }, chat);
+    // No participant on the ORIGINAL either side: still a refusal.
+    const bare = { key: { id: 'p1', remoteJid: chat, fromMe: false }, message: { conversation: 'x' } };
+    const editMsg = { key: { id: 'e1', remoteJid: chat, fromMe: false }, message: { protocolMessage: { type: 14, key: { id: 'p1' }, editedMessage: { conversation: 'y' } } } };
+    assert.deepEqual(verifyMessageEdit({ original: bare, editMsg, edit: getMessageEdit(editMsg), chatId: chat, isGroup: false }),
+      { ok: false, reason: 'other_author' }, chat);
+    // And the stores do not move.
+    const messageStore = createBoundedMessageStore(4);
+    const quotedMediaCache = createQuotedMediaCache(4);
+    messageStore.remember(original);
+    quotedMediaCache.remember(chat, 'p1', { body: 'promoção até sexta', hasMedia: false, mediaType: '', mediaUrls: [], senderId: alice, fromMe: false });
+    const forged = { key: { id: 'e9', remoteJid: chat, participant: mallory, fromMe: false }, message: { protocolMessage: { type: 14, key: { id: 'p1' }, editedMessage: { conversation: 'promoção acabou' } } } };
+    assert.equal(applyIncomingEdit({ edit: getMessageEdit(forged), editMsg: forged, chatId: chat, isGroup: false, sameIdentity, messageStore, quotedMediaCache }).ok, false);
+    assert.equal(messageStore.get('p1').message.conversation, 'promoção até sexta');
+    assert.equal(quotedMediaCache.get(chat, 'p1').body, 'promoção até sexta');
+  }
+
+  // A participant on either side counts in ANY chat type: a DM-shaped chat id
+  // whose messages name different writers is not one author.
+  const dm = '5511999990000@s.whatsapp.net';
+  const withParticipant = { key: { id: 'd1', remoteJid: dm, participant: alice, fromMe: false }, message: { conversation: 'x' } };
+  const edit = (participant) => {
+    const editMsg = { key: { id: 'e2', remoteJid: dm, fromMe: false, ...(participant ? { participant } : {}) }, message: { protocolMessage: { type: 14, key: { id: 'd1' }, editedMessage: { conversation: 'y' } } } };
+    return { editMsg, edit: getMessageEdit(editMsg), chatId: dm, isGroup: false, sameIdentity };
+  };
+  assert.deepEqual(verifyMessageEdit({ original: withParticipant, ...edit(alice) }), { ok: true });
+  assert.deepEqual(verifyMessageEdit({ original: withParticipant, ...edit(mallory) }), { ok: false, reason: 'other_author' });
+  assert.deepEqual(verifyMessageEdit({ original: withParticipant, ...edit(undefined) }), { ok: false, reason: 'other_author' });
+  const plain = { key: { id: 'd1', remoteJid: dm, fromMe: false }, message: { conversation: 'x' } };
+  assert.deepEqual(verifyMessageEdit({ original: plain, ...edit(mallory) }), { ok: false, reason: 'other_author' });
+  assert.deepEqual(verifyMessageEdit({ original: plain, ...edit(undefined) }), { ok: true });   // the plain DM
+  console.log('  ✓ the Status feed, a broadcast list and a channel are many-author chats too');
+}
+
+{
+  // The quote cache is rewritten only for an entry cached for the same author,
+  // and an edit never creates one.
+  const alice = '15550001111@s.whatsapp.net';
+  const aliceLid = '99990001111@lid';
+  const sameIdentity = (a, b) => [a, b].sort().join() === [alice, aliceLid].sort().join();
+  const entry = { body: 'old', hasMedia: true, mediaType: 'image', mediaUrls: ['/tmp/x.jpg'], senderId: alice, fromMe: false };
+  assert.equal(cacheEntryIsBy(entry, { senderId: alice, fromMe: false }), true);
+  assert.equal(cacheEntryIsBy(entry, { senderId: aliceLid, fromMe: false }, sameIdentity), true);
+  assert.equal(cacheEntryIsBy(entry, { senderId: aliceLid, fromMe: false }), false);
+  assert.equal(cacheEntryIsBy(entry, { senderId: '15550002222@s.whatsapp.net', fromMe: false }, sameIdentity), false);
+  assert.equal(cacheEntryIsBy(entry, { senderId: alice, fromMe: true }), false);
+  assert.equal(cacheEntryIsBy(null, { senderId: alice, fromMe: false }), false, 'nothing cached: nothing to rewrite');
+  assert.equal(cacheEntryIsBy({ body: 'old' }, { senderId: alice, fromMe: false }), false, 'an entry with no sender is nobody\'s');
+  console.log('  ✓ a quote-cache entry is rewritten only for its own author');
+}
+
+{
+  // The whole decision against the real stores, as the upsert handler runs it.
+  const group = '120363001234567890@g.us';
+  const otherGroup = '120363009999999999@g.us';
+  const alice = '15550001111@s.whatsapp.net';
+  const mallory = '15550002222@s.whatsapp.net';
+  const guide = '5511999990000@s.whatsapp.net';
+  const me = ['5521900000000@s.whatsapp.net'];
+
+  const fresh = () => {
+    const messageStore = createBoundedMessageStore(16);
+    const quotedMediaCache = createQuotedMediaCache(16);
+    const remember = (msg, chatId, entry) => {
+      messageStore.remember(msg);
+      quotedMediaCache.remember(chatId, msg.key.id, { ...entry, senderId: msg.key.participant || chatId, fromMe: Boolean(msg.key.fromMe) });
+    };
+    remember({ key: { id: 'said-1', remoteJid: group, participant: alice, fromMe: false }, message: { conversation: 'chego às 10h' } },
+      group, { body: 'chego às 10h', hasMedia: false, mediaType: '', mediaUrls: [] });
+    remember({ key: { id: 'card-1', remoteJid: guide, fromMe: false }, message: { imageMessage: { caption: 'Horário: *9:00 às 10:00 hrs*', url: 'https://cdn.example/x' } } },
+      guide, { body: 'Horário: *9:00 às 10:00 hrs*', hasMedia: true, mediaType: 'image', mediaUrls: ['/cache/img_1.jpg'] });
+    return { messageStore, quotedMediaCache };
+  };
+  const editOf = (targetId, content, key) => {
+    const editMsg = { key: { id: `edit-of-${targetId}`, ...key }, message: { protocolMessage: { type: 14, key: { id: targetId }, editedMessage: content } } };
+    return { editMsg, edit: getMessageEdit(editMsg), chatId: key.remoteJid, isGroup: key.remoteJid.endsWith('@g.us'), ownIds: me };
+  };
+  const textOf = (stores, id) => {
+    const m = stores.messageStore.get(id)?.message;
+    return m?.conversation ?? m?.imageMessage?.caption;
+  };
+
+  // 1. A group member edits ANOTHER member's message: nothing changes.
+  let s = fresh();
+  assert.deepEqual(applyIncomingEdit({ ...s, ...editOf('said-1', { conversation: 'não vou mais' }, { remoteJid: group, participant: mallory, fromMe: false }) }),
+    { ok: false, reason: 'other_author' });
+  assert.equal(textOf(s, 'said-1'), 'chego às 10h');
+  assert.equal(s.quotedMediaCache.get(group, 'said-1').body, 'chego às 10h');
+
+  // 2. A target id that belongs to another chat: nothing changes there, and
+  // no entry appears under the chat the edit was sent in.
+  s = fresh();
+  assert.deepEqual(applyIncomingEdit({ ...s, ...editOf('card-1', { imageMessage: { caption: 'Horário: *23:00 às 23:30*' } }, { remoteJid: otherGroup, participant: mallory, fromMe: false }) }),
+    { ok: false, reason: 'other_chat' });
+  assert.equal(textOf(s, 'card-1'), 'Horário: *9:00 às 10:00 hrs*');
+  assert.equal(s.quotedMediaCache.get(guide, 'card-1').body, 'Horário: *9:00 às 10:00 hrs*');
+  assert.equal(s.quotedMediaCache.get(otherGroup, 'card-1'), null);
+
+  // 3. A target nobody has seen: no verdict, and no cache entry is created.
+  s = fresh();
+  assert.deepEqual(applyIncomingEdit({ ...s, ...editOf('never-seen', { conversation: 'x' }, { remoteJid: group, participant: alice, fromMe: false }) }),
+    { ok: false, reason: 'unknown_original' });
+  assert.equal(s.messageStore.get('never-seen'), null);
+  assert.equal(s.quotedMediaCache.get(group, 'never-seen'), null);
+
+  // 3b. Stored but not cached (the cache is its own bounded map): the store
+  // takes the verified edit, the cache still gains nothing.
+  s = fresh();
+  s.messageStore.remember({ key: { id: 'said-2', remoteJid: group, participant: alice, fromMe: false }, message: { conversation: 'a' } });
+  assert.deepEqual(applyIncomingEdit({ ...s, ...editOf('said-2', { conversation: 'b' }, { remoteJid: group, participant: alice, fromMe: false }) }), { ok: true });
+  assert.equal(textOf(s, 'said-2'), 'b');
+  assert.equal(s.quotedMediaCache.get(group, 'said-2'), null);
+
+  // 4. The author edits her own text...
+  s = fresh();
+  assert.deepEqual(applyIncomingEdit({ ...s, ...editOf('said-1', { conversation: 'chego às 11h' }, { remoteJid: group, participant: alice, fromMe: false }) }), { ok: true });
+  assert.equal(textOf(s, 'said-1'), 'chego às 11h');
+  assert.equal(s.quotedMediaCache.get(group, 'said-1').body, 'chego às 11h');
+
+  // ...and the guide the caption of her own image: new text, same media.
+  assert.deepEqual(applyIncomingEdit({ ...s, ...editOf('card-1', { imageMessage: { caption: 'Horário: *3:10 às 4:10 hrs*' } }, { remoteJid: guide, fromMe: false }) }), { ok: true });
+  assert.equal(textOf(s, 'card-1'), 'Horário: *3:10 às 4:10 hrs*');
+  assert.equal(s.messageStore.get('card-1').message.imageMessage.url, 'https://cdn.example/x');
+  assert.deepEqual(s.quotedMediaCache.get(guide, 'card-1'),
+    { body: 'Horário: *3:10 às 4:10 hrs*', hasMedia: true, mediaType: 'image', mediaUrls: ['/cache/img_1.jpg'], senderId: guide, fromMe: false });
+  // The edit itself is never stored as a message.
+  assert.equal(s.messageStore.get('edit-of-card-1'), null);
+  assert.equal(s.quotedMediaCache.get(guide, 'edit-of-card-1'), null);
+
+  // A cache entry written for someone else under the same key is left alone
+  // even when the stored message passes.
+  s = fresh();
+  s.quotedMediaCache.remember(group, 'said-1', { body: 'other', hasMedia: false, mediaType: '', mediaUrls: [], senderId: mallory, fromMe: false });
+  assert.deepEqual(applyIncomingEdit({ ...s, ...editOf('said-1', { conversation: 'chego às 11h' }, { remoteJid: group, participant: alice, fromMe: false }) }), { ok: true });
+  assert.equal(s.quotedMediaCache.get(group, 'said-1').body, 'other');
+  console.log('  ✓ an edit reaches the message store and the quote cache only from the author, in the chat');
 }
 
 console.log('\n✅ All WhatsApp native bridge helper tests passed.');
