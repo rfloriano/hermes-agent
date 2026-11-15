@@ -586,3 +586,34 @@ test('a backfilled edit carries the fields the archive files it under', () => {
   const src = readFileSync(BRIDGE_PATH, 'utf-8');
   assert.match(src, /\.\.\.\(edit \? \{ edited: true, original_message_id: edit\.targetId \} : \{\}\),/);
 });
+
+// --- a reply whose original the bridge no longer holds ---
+//
+// The payload, the fallback's validation and the answer's shape are unit-tested
+// in bridge.native.test.mjs. The /send handler needs a socket, so what it does
+// with them is pinned at source level, like the edit decisions above.
+
+test('/send hands the caller\'s reply_fallback to the payload builder, for the first chunk only', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /replyTo,[\s\S]{0,400}?reply_fallback: replyFallback,[\s\S]{0,300}?\} = req\.body;/);
+  assert.match(src, /buildTextSendPayload\(chunks\[i\], \{\s*chatId,\s*replyTo: i === 0 \? replyTo : undefined,\s*replyFallback: i === 0 \? replyFallback : undefined,\s*mentions: i === 0 \? mentions : undefined,\s*messageStore,\s*\}\);/);
+  // The handler never builds a quote of its own: whether the store or the
+  // fallback is used is buildTextSendPayload's decision alone.
+  assert.equal(src.includes('buildReplyFallbackQuote('), false);
+  // Read from the body once, handed over once (key and value): nowhere else.
+  assert.equal(src.match(/\breplyFallback\b/g).length, 3);
+});
+
+test('/send answers where the quote came from, and says so in the log when there is none', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /if \(i === 0\) \{\s*quotedFrom = from;/);
+  assert.match(src, /res\.json\(sendResponseBody\(\{ messageIds, replyTo, quotedFrom \}\)\);/);
+  assert.match(src, /if \(fallbackRefused\) \{\s*console\.warn\(`\[bridge\] reply_fallback refused \(\$\{fallbackRefused\}\): chat=\$\{redactWhatsAppId\(chatId\)\}`\);/);
+  assert.match(src, /if \(replyTo && !quotedFrom\) \{\s*console\.warn\(`\[bridge\] reply target not held, sending unquoted: chat=\$\{redactWhatsAppId\(chatId\)\}`\);/);
+});
+
+test('the message store holds 4,096 messages, and nothing else builds one', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /const MESSAGE_STORE_LIMIT = 4096;\s*const messageStore = createBoundedMessageStore\(MESSAGE_STORE_LIMIT\);/);
+  assert.equal(src.match(/createBoundedMessageStore\(/g).length, 1);
+});

@@ -57,6 +57,7 @@ import {
   normalizeWhatsAppId,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
+  sendResponseBody,
   writeJsonLine,
 } from './bridge_helpers.js';
 
@@ -408,7 +409,16 @@ const MAX_QUEUE_SIZE = 100;
 // sustained sending.
 const recentlySentIds = createOutboundIdTracker(512);
 const recentlyProcessedPollUpdates = createOutboundIdTracker(512);
-const messageStore = createBoundedMessageStore(512);
+// Recent messages by id, across ALL chats: what a quoted reply is built from,
+// what an incoming edit is checked against, and where a poll's creation
+// message is found. An entry is the message as Baileys delivered it: its text,
+// or a media message's keys and inline thumbnail, never the media itself. It
+// was 512, which an account following some twenty busy groups can fill
+// between a message and the reply to it: the reply then went out unquoted.
+// Nothing iterates the store; every lookup is by id. A reply whose target is
+// gone all the same can carry `reply_fallback` (see /send).
+const MESSAGE_STORE_LIMIT = 4096;
+const messageStore = createBoundedMessageStore(MESSAGE_STORE_LIMIT);
 // Bounded cache of already-downloaded inbound media, so a later reply to an
 // uncaptioned photo/video/document/voice note can still surface the original
 // file — see createQuotedMediaCache's doc comment in bridge_helpers.js.
@@ -1346,10 +1356,11 @@ async function startSocket() {
           });
           continue;
         }
-        // An original this bridge no longer holds (a restart, or more than 512
-        // messages ago) cannot be checked here. The edit is still delivered,
-        // marked as unverified and applied to nothing in the bridge: whoever
-        // keeps the full history has the original's sender and must compare.
+        // An original this bridge no longer holds (a restart, or more than
+        // MESSAGE_STORE_LIMIT messages ago) cannot be checked here. The edit
+        // is still delivered, marked as unverified and applied to nothing in
+        // the bridge: whoever keeps the full history has the original's sender
+        // and must compare.
         event.editAuthorVerified = verdict.ok;
         observeOnly = true;
       }
@@ -1522,6 +1533,10 @@ app.post('/send', async (req, res) => {
     chatId,
     message,
     replyTo,
+    // { text, participant? }: what the message `replyTo` names said, from a
+    // caller that keeps its own record of it. Used only when the store below
+    // no longer holds that message (see buildReplyFallbackQuote).
+    reply_fallback: replyFallback,
     mentions,
     mark_read: markRead = false,
     typing_enabled: typingEnabled = true,
@@ -1545,15 +1560,28 @@ app.post('/send', async (req, res) => {
 
     const chunks = splitLongMessage(formatOutgoingMessage(message, fmtOpts));
     const messageIds = [];
+    // Where the reply's quote came from: 'store', 'fallback', or false when
+    // the text went out plain. Reported in the answer; it used to be silent.
+    let quotedFrom;
     for (let i = 0; i < chunks.length; i += 1) {
       // Build the send payload (quoted reply, if any, rides in `options`).
       // Only the first chunk carries the reply-to; later chunks are plain.
-      const { content: payload, options } = buildTextSendPayload(chunks[i], {
+      const { content: payload, options, quotedFrom: from, fallbackRefused } = buildTextSendPayload(chunks[i], {
         chatId,
         replyTo: i === 0 ? replyTo : undefined,
+        replyFallback: i === 0 ? replyFallback : undefined,
         mentions: i === 0 ? mentions : undefined,
         messageStore,
       });
+      if (i === 0) {
+        quotedFrom = from;
+        if (fallbackRefused) {
+          console.warn(`[bridge] reply_fallback refused (${fallbackRefused}): chat=${redactWhatsAppId(chatId)}`);
+        }
+        if (replyTo && !quotedFrom) {
+          console.warn(`[bridge] reply target not held, sending unquoted: chat=${redactWhatsAppId(chatId)}`);
+        }
+      }
       // Typing indicator only before the first chunk; subsequent chunks send
       // immediately. performTypingAndSend forwards the built payload + options
       // (so the quoted-reply metadata survives) to sendWithTimeout.
@@ -1577,11 +1605,7 @@ app.post('/send', async (req, res) => {
       }
     }
 
-    res.json({
-      success: true,
-      messageId: messageIds[messageIds.length - 1],
-      messageIds,
-    });
+    res.json(sendResponseBody({ messageIds, replyTo, quotedFrom }));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

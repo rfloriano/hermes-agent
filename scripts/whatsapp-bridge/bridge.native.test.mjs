@@ -10,13 +10,14 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { getAggregateVotesInPollMessage } from '@whiskeysockets/baileys';
+import { generateWAMessage, getAggregateVotesInPollMessage } from '@whiskeysockets/baileys';
 
 import {
   addMentions,
   applyIncomingEdit,
   applyMessageEdit,
   buildPollPayload,
+  buildReplyFallbackQuote,
   buildTextSendPayload,
   cacheEntryIsBy,
   createBoundedMessageStore,
@@ -28,6 +29,8 @@ import {
   mediaPayloadForFile,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
+  REPLY_FALLBACK_MAX_CHARS,
+  sendResponseBody,
   verifyMessageEdit,
 } from './bridge_helpers.js';
 
@@ -1030,6 +1033,169 @@ import {
   assert.deepEqual(applyIncomingEdit({ ...s, ...editOf('said-1', { conversation: 'chego às 11h' }, { remoteJid: group, participant: alice, fromMe: false }) }), { ok: true });
   assert.equal(s.quotedMediaCache.get(group, 'said-1').body, 'other');
   console.log('  ✓ an edit reaches the message store and the quote cache only from the author, in the chat');
+}
+
+// -- a reply whose original the bridge no longer holds ----------------------
+//
+// The store is in memory and bounded, so after a restart or a busy hour a reply
+// used to go out as plain text and nothing said so. /send now reports where the
+// quote came from, and a caller that kept the original's text can hand it over.
+{
+  const guide = '205918633500914@lid';
+  const group = '120363001234567890@g.us';
+  const alice = '15550001111@s.whatsapp.net';
+  const card = '*The Barnstormer*\nHorário: *3:10 às 4:10 hrs*';
+  const empty = () => createBoundedMessageStore(4);
+  const holding = () => {
+    const store = createBoundedMessageStore(4);
+    store.remember({
+      key: { id: 'CARD0001', remoteJid: guide, fromMe: false },
+      message: { imageMessage: { caption: card, url: 'https://cdn.example/x' } },
+    });
+    return store;
+  };
+  const reply = (extra) => buildTextSendPayload('Entramos', { chatId: guide, replyTo: 'CARD0001', ...extra });
+
+  // Store hit: exactly what it always was, and now it says so.
+  let out = reply({ messageStore: holding() });
+  assert.deepEqual(out.content, { text: 'Entramos' });
+  assert.equal(out.options.quoted.message.imageMessage.caption, card);
+  assert.equal(out.quotedFrom, 'store');
+  assert.equal(out.fallbackRefused, undefined);
+
+  // The real message always wins: a fallback offered beside it is not even looked at.
+  for (const replyFallback of [{ text: 'something else entirely' }, { text: 7 }, 'junk', null]) {
+    out = reply({ messageStore: holding(), replyFallback });
+    assert.equal(out.quotedFrom, 'store');
+    assert.equal(out.options.quoted.message.imageMessage.caption, card);
+    assert.equal(out.options.quoted.message.conversation, undefined);
+    assert.equal(out.fallbackRefused, undefined);
+  }
+
+  // Miss, no fallback: plain text as before, reported as unquoted.
+  out = reply({ messageStore: empty() });
+  assert.deepEqual(out.content, { text: 'Entramos' });
+  assert.deepEqual(out.options, {});
+  assert.equal(out.quotedFrom, false);
+  assert.equal(out.fallbackRefused, undefined);
+
+  // Miss with a valid fallback: the quote is built from it. A direct chat
+  // needs no participant.
+  out = reply({ messageStore: empty(), replyFallback: { text: card } });
+  assert.equal(out.quotedFrom, 'fallback');
+  assert.deepEqual(out.options, {
+    quoted: { key: { remoteJid: guide, id: 'CARD0001', fromMe: false }, message: { conversation: card } },
+  });
+  assert.deepEqual(out.content, { text: 'Entramos' });
+
+  // No replyTo: no quote and no outcome, whatever else is handed in.
+  out = buildTextSendPayload('Entramos', { chatId: guide, messageStore: holding(), replyFallback: { text: card } });
+  assert.deepEqual(out, { content: { text: 'Entramos' }, options: {} });
+  for (const replyTo of [undefined, null, '']) {
+    out = buildTextSendPayload('x', { chatId: guide, replyTo, messageStore: empty(), replyFallback: { text: card } });
+    assert.deepEqual(out, { content: { text: 'x' }, options: {} });
+  }
+  console.log('  ✓ a reply reports its quote: the store first, a fallback on a miss, plain text otherwise');
+
+  // Miss with an invalid fallback: refused as a fallback, sent plain.
+  const refused = [
+    [null, 'not_an_object'], ['text', 'not_an_object'], [[{ text: card }], 'not_an_object'], [7, 'not_an_object'],
+    [{}, 'text'], [{ text: '' }, 'text'], [{ text: '   \n ' }, 'text'], [{ text: '\u0000\u0007\u001b' }, 'text'],
+    [{ text: 7 }, 'text'], [{ text: [card] }, 'text'], [{ text: { conversation: card } }, 'text'], [{ text: null }, 'text'],
+    [{ text: card, participant: '' }, 'participant'], [{ text: card, participant: null }, 'participant'],
+    [{ text: card, participant: 7 }, 'participant'], [{ text: card, participant: group }, 'participant'],
+    [{ text: card, participant: '15550001111:3@s.whatsapp.net' }, 'participant'],
+    [{ text: card, participant: '15550001111' }, 'participant'], [{ text: card, participant: 'status@broadcast' }, 'participant'],
+    [{ text: card, participant: alice + '\n' }, 'participant'], [{ text: card, participant: ' ' + alice }, 'participant'],
+    [{ text: card, fromMe: true }, 'unknown_field'], [{ text: card, key: { id: 'OTHER' } }, 'unknown_field'],
+    [{ text: card, message: { imageMessage: {} } }, 'unknown_field'], [{ text: card, remoteJid: group }, 'unknown_field'],
+  ];
+  for (const [replyFallback, reason] of refused) {
+    out = reply({ messageStore: empty(), replyFallback });
+    assert.deepEqual(out, { content: { text: 'Entramos' }, options: {}, quotedFrom: false, fallbackRefused: reason },
+      JSON.stringify(replyFallback));
+  }
+  // The chat and the id must be ones a quote can be built for.
+  for (const chatId of ['status@broadcast', '120363000000000001@newsletter', '5511999990000', '5511999990000:2@s.whatsapp.net',
+    '1234567890@broadcast', '', undefined, 7, guide + ' ']) {
+    assert.deepEqual(buildReplyFallbackQuote({ chatId, replyTo: 'CARD0001', replyFallback: { text: card } }),
+      { ok: false, reason: 'chat' }, String(chatId));
+  }
+  for (const replyTo of ['', 'a b', 'CARD0001\n', 'x'.repeat(129), '../etc', 7, undefined, null]) {
+    assert.deepEqual(buildReplyFallbackQuote({ chatId: guide, replyTo, replyFallback: { text: card } }),
+      { ok: false, reason: 'message_id' }, String(replyTo));
+  }
+  // In a group the author has to be named: without one Baileys would
+  // attribute the quote to the group itself.
+  assert.deepEqual(buildReplyFallbackQuote({ chatId: group, replyTo: 'M1234567', replyFallback: { text: 'oi' } }),
+    { ok: false, reason: 'participant' });
+  assert.deepEqual(buildReplyFallbackQuote({ chatId: group, replyTo: 'M1234567', replyFallback: { text: 'oi', participant: alice } }),
+    { ok: true, quoted: { key: { remoteJid: group, id: 'M1234567', fromMe: false, participant: alice }, message: { conversation: 'oi' } } });
+  assert.deepEqual(buildReplyFallbackQuote(), { ok: false, reason: 'not_an_object' });
+  console.log('  ✓ a fallback that is not a plain text for a quotable chat is refused, and the reply goes out plain');
+
+  // The text: capped at 1,024 characters, control characters other than the
+  // newline removed, nothing else touched.
+  assert.equal(REPLY_FALLBACK_MAX_CHARS, 1024);
+  const quotedText = (text) => buildReplyFallbackQuote({ chatId: guide, replyTo: 'CARD0001', replyFallback: { text } }).quoted.message.conversation;
+  assert.equal(quotedText('x'.repeat(1024)).length, 1024);
+  assert.equal(quotedText('x'.repeat(5000)), 'x'.repeat(1024));
+  assert.equal(quotedText('ab' + 'x'.repeat(5000)), 'ab' + 'x'.repeat(1022));
+  // Counted in characters, never cutting one in half.
+  assert.equal(quotedText('🎢'.repeat(2000)), '🎢'.repeat(1024));
+  assert.equal(quotedText('linha um\r\nlinha\tdois\u0000\u0007\u001b[31m\u007f\u0085\u009f fim'), 'linha um\nlinhadois[31m fim');
+  assert.equal(quotedText(card), card);
+  assert.equal(quotedText('às 4:10 🙌 *negrito* _it_'), 'às 4:10 🙌 *negrito* _it_');
+  // Removed first, capped after: control characters do not eat the budget.
+  assert.equal(quotedText('\u0001'.repeat(3000) + 'y'.repeat(1030)), 'y'.repeat(1024));
+  console.log('  ✓ a fallback text is capped at 1,024 characters and loses its control characters, newline aside');
+
+  // What /send answers.
+  assert.deepEqual(sendResponseBody({ messageIds: ['A1'], replyTo: 'CARD0001', quotedFrom: 'store' }),
+    { success: true, messageId: 'A1', messageIds: ['A1'], quoted: 'store' });
+  assert.deepEqual(sendResponseBody({ messageIds: ['A1'], replyTo: 'CARD0001', quotedFrom: 'fallback' }),
+    { success: true, messageId: 'A1', messageIds: ['A1'], quoted: 'fallback' });
+  assert.deepEqual(sendResponseBody({ messageIds: ['A1', 'A2'], replyTo: 'CARD0001', quotedFrom: false }),
+    { success: true, messageId: 'A2', messageIds: ['A1', 'A2'], quoted: false });
+  assert.deepEqual(sendResponseBody({ messageIds: ['A1'], replyTo: 'CARD0001', quotedFrom: undefined }),
+    { success: true, messageId: 'A1', messageIds: ['A1'], quoted: false });
+  // No reply asked for: the answer is exactly what it was.
+  for (const replyTo of [undefined, null, '']) {
+    const body = sendResponseBody({ messageIds: ['A1'], replyTo, quotedFrom: undefined });
+    assert.deepEqual(body, { success: true, messageId: 'A1', messageIds: ['A1'] });
+    assert.equal('quoted' in body, false);
+  }
+  console.log('  ✓ /send says "store", "fallback" or false for a reply, and nothing for a plain send');
+
+  // Through Baileys' own message builder (no socket): the fallback becomes a
+  // native reply naming the card's id, attributed to the chat in a DM and to
+  // the named participant in a group, and not marked as from another chat.
+  const logger = { child: () => logger, trace() {}, debug() {}, info() {}, warn() {}, error() {} };
+  const me = '5521900000000:7@s.whatsapp.net';
+  const built = async (chatId, payload) => (await generateWAMessage(chatId, payload.content, { ...payload.options, userJid: me, logger }))
+    .message.extendedTextMessage;
+  const viaFallback = await built(guide, reply({ messageStore: empty(), replyFallback: { text: card } }));
+  assert.equal(viaFallback.text, 'Entramos');
+  assert.equal(viaFallback.contextInfo.stanzaId, 'CARD0001');
+  assert.equal(viaFallback.contextInfo.participant, guide);
+  assert.equal(viaFallback.contextInfo.quotedMessage.conversation, card);
+  assert.ok(!viaFallback.contextInfo.remoteJid);
+  // The same reply from the store differs only in what is quoted.
+  const viaStore = await built(guide, reply({ messageStore: holding() }));
+  assert.equal(viaStore.contextInfo.stanzaId, viaFallback.contextInfo.stanzaId);
+  assert.equal(viaStore.contextInfo.participant, viaFallback.contextInfo.participant);
+  assert.equal(viaStore.contextInfo.quotedMessage.imageMessage.caption, card);
+  assert.ok(!viaStore.contextInfo.remoteJid);
+  const inGroup = await built(group, buildTextSendPayload('ok', {
+    chatId: group, replyTo: 'M1234567', messageStore: empty(), replyFallback: { text: 'oi', participant: alice },
+  }));
+  assert.equal(inGroup.contextInfo.stanzaId, 'M1234567');
+  assert.equal(inGroup.contextInfo.participant, alice);
+  assert.ok(!inGroup.contextInfo.remoteJid);
+  // Unquoted, there is no contextInfo at all: that is the plain "Entramos".
+  const plain = await built(guide, reply({ messageStore: empty() }));
+  assert.ok(!plain.contextInfo?.stanzaId);
+  console.log('  ✓ Baileys builds a native reply from a fallback quote: card id, author, no foreign chat');
 }
 
 console.log('\n✅ All WhatsApp native bridge helper tests passed.');

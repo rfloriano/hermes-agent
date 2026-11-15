@@ -413,17 +413,104 @@ export function addMentions(payload, mentions) {
   return payload;
 }
 
-export function buildTextSendPayload(text, { replyTo, messageStore, mentions } = {}) {
+// The most a caller-supplied quote text may hold, in characters (code points).
+export const REPLY_FALLBACK_MAX_CHARS = 1024;
+
+const PLAIN_USER_JID_RE = /^[0-9]{5,20}@(?:s\.whatsapp\.net|lid)$/;
+const GROUP_JID_RE = /^[0-9-]{5,40}@g\.us$/;
+const FALLBACK_MESSAGE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+// Cc (C0, DEL, C1) except the newline.
+const CONTROL_EXCEPT_NEWLINE_RE = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/g;
+
+/**
+ * The quoted message for a reply whose original this bridge no longer holds,
+ * built from what the caller says the original was.
+ *
+ * The message store is in memory and bounded: after a restart, or once enough
+ * messages have arrived in other chats, a reply to an older message used to go
+ * out as plain text with nothing saying so. A caller that keeps its own record
+ * of the original (the watcher's archive) can hand its text over as
+ * `reply_fallback: { text, participant? }` and the reply is still a reply.
+ *
+ * What Baileys reads from `options.quoted` (generateWAMessageFromContent,
+ * Utils/messages.js, 7.0.0-rc13) is `key.id` (the stanza id), `key.fromMe`,
+ * `key.remoteJid`, `message`, and for the author of a message that is not
+ * ours `participant || key.participant || key.remoteJid`. So in a direct chat
+ * the chat id is the author and no participant is needed; in a group the
+ * author has to be named, or the quote would be attributed to the group
+ * itself. `remoteJid` is the chat being sent to, which keeps Baileys from
+ * marking the quote as coming from another chat.
+ *
+ * The text is the caller's claim about someone else's message, so it is kept
+ * to a plain bounded string and this is never used when the real message is
+ * in the store (see buildTextSendPayload). Always `fromMe: false`: this quotes
+ * a message received, not one sent.
+ *
+ * Returns { ok: true, quoted } or { ok: false, reason }.
+ */
+export function buildReplyFallbackQuote({ chatId, replyTo, replyFallback } = {}) {
+  const refuse = (reason) => ({ ok: false, reason });
+  if (!replyFallback || typeof replyFallback !== 'object' || Array.isArray(replyFallback)) return refuse('not_an_object');
+  if (Object.keys(replyFallback).some((k) => k !== 'text' && k !== 'participant')) return refuse('unknown_field');
+  if (typeof replyTo !== 'string' || !FALLBACK_MESSAGE_ID_RE.test(replyTo)) return refuse('message_id');
+  if (typeof chatId !== 'string') return refuse('chat');
+  const isGroup = GROUP_JID_RE.test(chatId);
+  if (!isGroup && !PLAIN_USER_JID_RE.test(chatId)) return refuse('chat');
+
+  if (typeof replyFallback.text !== 'string') return refuse('text');
+  const text = Array.from(replyFallback.text.replace(CONTROL_EXCEPT_NEWLINE_RE, ''))
+    .slice(0, REPLY_FALLBACK_MAX_CHARS)
+    .join('');
+  if (!text.trim()) return refuse('text');
+
+  const key = { remoteJid: chatId, id: replyTo, fromMe: false };
+  if ('participant' in replyFallback) {
+    const participant = replyFallback.participant;
+    if (typeof participant !== 'string' || !PLAIN_USER_JID_RE.test(participant)) return refuse('participant');
+    key.participant = participant;
+  } else if (isGroup) {
+    return refuse('participant');
+  }
+  return { ok: true, quoted: { key, message: { conversation: text } } };
+}
+
+/**
+ * `quotedFrom` says where the quote of a reply came from: 'store' (the real
+ * message), 'fallback' (built from `replyFallback`), or false (none: the text
+ * goes out plain). It is undefined when no `replyTo` was asked for.
+ * `fallbackRefused` is the reason an offered fallback was needed and not used.
+ */
+export function buildTextSendPayload(text, { chatId, replyTo, messageStore, mentions, replyFallback } = {}) {
   const content = addMentions({ text }, mentions);
   const options = {};
+  if (!replyTo) return { content, options };
   const quoted = messageStore?.get(replyTo);
   if (quoted?.key && quoted?.message) {
     // Baileys expects quoted messages as sendMessage options, not inside the
     // message content payload. Keeping this split avoids silently sending a
     // literal/ignored `quoted` field instead of a native WhatsApp reply.
     options.quoted = quoted;
+    return { content, options, quotedFrom: 'store' };       // the real one always wins
   }
-  return { content, options };
+  if (replyFallback === undefined) return { content, options, quotedFrom: false };
+  const fallback = buildReplyFallbackQuote({ chatId, replyTo, replyFallback });
+  if (!fallback.ok) return { content, options, quotedFrom: false, fallbackRefused: fallback.reason };
+  options.quoted = fallback.quoted;
+  return { content, options, quotedFrom: 'fallback' };
+}
+
+/**
+ * /send's answer. `quoted` is present only when a reply was asked for, so a
+ * caller can tell a reply that went out quoting its message ('store',
+ * 'fallback') from one that went out as plain text (false).
+ */
+export function sendResponseBody({ messageIds, replyTo, quotedFrom }) {
+  return {
+    success: true,
+    messageId: messageIds[messageIds.length - 1],
+    messageIds,
+    ...(replyTo ? { quoted: quotedFrom || false } : {}),
+  };
 }
 
 export function buildLocationPayload({ latitude, longitude, name, address } = {}) {
