@@ -543,9 +543,14 @@ test('the live handler delivers an edit to the hooks only, never as a prompt', (
   // Bare, an edit in the owner's self-chat would run as a second prompt, and in
   // bot mode an allowlisted contact could re-prompt by editing an old message.
   const src = readFileSync(BRIDGE_PATH, 'utf-8');
-  assert.match(src, /const edit = event\.isEdit \? getMessageEdit\(msg\) : null;\s*if \(edit\) \{[\s\S]{0,3500}?observeOnly = true;\s*\}/);
+  // (getIncomingEdit: a readable edit, or a secret-encrypted one that would
+  // not decrypt. Both take this one path.)
+  assert.match(src, /const edit = event\.isEdit \? getIncomingEdit\(msg\) : null;\s*if \(edit\) \{[\s\S]{0,3500}?observeOnly = true;\s*\}/);
   // ...and it is decided before the "empty" skip that used to swallow it.
-  assert.ok(src.indexOf('const edit = event.isEdit ? getMessageEdit(msg) : null;') < src.indexOf("reason: 'empty',"));
+  assert.ok(src.indexOf('const edit = event.isEdit ? getIncomingEdit(msg) : null;') < src.indexOf("reason: 'empty',"));
+  // There is one edit path: nothing else in the handler asks whether a
+  // message is an edit.
+  assert.equal(src.match(/getIncomingEdit\(/g).length, 1);
 });
 
 test('the live handler drops the echo of an edit Hermes made to its own message', () => {
@@ -580,6 +585,89 @@ test('the live handler refuses an edit that is not its author\'s, and flags one 
 test('the identity comparison for edits is the allowlist\'s own phone/LID resolution', () => {
   const src = readFileSync(BRIDGE_PATH, 'utf-8');
   assert.match(src, /function sameWhatsAppIdentity\(a, b\) \{\s*const other = normalizeWhatsAppIdentifier\(b\);\s*return !!other && expandWhatsAppIdentifiers\(a, SESSION_DIR\)\.has\(other\);\s*\}/);
+});
+
+// --- secret-encrypted edits ---
+//
+// The decryption, its candidate order, the unreadable event and the debug
+// capture are unit-tested in bridge.native.test.mjs, through a function that
+// takes the handler's steps in the handler's order. These pin that the live
+// handler does take them.
+
+test('the live handler decrypts a secret-encrypted edit past the gates, into the one edit path', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  // The loop reads `msg`, which starts as the stanza received...
+  assert.match(src, /for \(const received of messages\) \{\s*if \(!received\.message\) continue;[\s\S]{0,500}?let msg = received;/);
+  // ...and becomes the decrypted stanza in exactly one place.
+  assert.equal(src.match(/[^.\w]msg = /g).length, 2, 'declared once, replaced once');
+  assert.match(src, /const secretEdit = getSecretMessageEdit\(msg\);\s*if \(secretEdit\) \{\s*const original = messageStore\.get\(secretEdit\.targetId\);\s*const attempt = decryptSecretMessageEdit\(\{\s*msg,\s*original,\s*ownId: sock\.user\?\.id,\s*ownLid: sock\.user\?\.lid,\s*decodeMessage: \(bytes\) => proto\.Message\.decode\(bytes\),[\s\S]{0,200}?alternateId: \(id\) => alternateWhatsAppId\(id, SESSION_DIR\),\s*\}\);/);
+  assert.match(src, /if \(attempt\.ok\) \{\s*msg = attempt\.message;\s*\}/);
+  assert.equal(src.match(/decryptSecretMessageEdit\(/g).length, 1);
+  // After the mode, self-chat and allowlist gates, like any message of its
+  // chat; before the event is built and before the edit path reads it.
+  const at = src.indexOf('const secretEdit = getSecretMessageEdit(msg);');
+  assert.ok(src.indexOf('if (!intakeAllowed) {') < at);
+  assert.ok(src.indexOf("reason: 'self_chat_mode_rejects_non_self',", src.indexOf("sock.ev.on('messages.upsert'")) < at);
+  assert.ok(at < src.indexOf('const event = await extractBridgeEvent({'));
+  assert.ok(at < src.indexOf('const edit = event.isEdit ? getIncomingEdit(msg) : null;'));
+});
+
+test('the live handler delivers an edit it could not decrypt, and applies it to nothing', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  // Its body is empty by nature: the "empty" skip must let it through.
+  assert.match(src, /if \(!event\.body && !event\.hasMedia && !event\.quotedMediaUrls\.length && !event\.editUnreadable\) \{[\s\S]{0,100}?reason: 'empty',/);
+  // The handler never sets the flag itself: extractBridgeEvent does, from the
+  // stanza, and applyIncomingEdit is what refuses to apply such an edit (both
+  // unit-tested). The only other mention is a comment.
+  assert.equal(src.match(/editUnreadable/g).length, 2);
+  assert.equal(src.includes('editUnreadable ='), false);
+  assert.equal(src.includes('editUnreadable:'), false);
+});
+
+test('the debug capture of an undecryptable edit is written only under WHATSAPP_DEBUG, beside the session', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /const SECRET_EDIT_DEBUG_FILE = path\.resolve\(SESSION_DIR, '\.\.', 'secret-edit-debug\.jsonl'\);/);
+  // Built and written in one place: the failure branch, behind the switch
+  // (the helper checks the switch again, and holds the 50-line cap).
+  assert.match(src, /\} else if \(WHATSAPP_DEBUG\) \{\s*appendSecretEditCapture\(\{\s*enabled: WHATSAPP_DEBUG,\s*file: SECRET_EDIT_DEBUG_FILE,\s*record: buildSecretEditCapture\(\{ msg, original, ownId: sock\.user\?\.id, ownLid: sock\.user\?\.lid, attempt \}\),\s*\}\);\s*\}/);
+  assert.equal(src.match(/appendSecretEditCapture\(/g).length, 1);
+  assert.equal(src.match(/buildSecretEditCapture\(/g).length, 1);
+  assert.equal(src.match(/SECRET_EDIT_DEBUG_FILE/g).length, 2);
+});
+
+test('each secret-edit attempt logs one debug event with no ids and no key material', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  const block = src.match(/emitDebugEvent\(\{\s*stage: 'secret_edit',[\s\S]*?\}\);/);
+  assert.ok(block, 'one event per attempt');
+  assert.equal(src.match(/stage: 'secret_edit'/g).length, 1);
+  assert.match(block[0], /outcome: attempt\.ok \? 'decrypted' : 'unreadable',\s*reason: attempt\.ok \? '' : attempt\.reason,/);
+  assert.match(block[0], /chatId: redactWhatsAppId\(chatId\),/);
+  // Of the ids tried it says how many, and which FORM of each opened it.
+  assert.match(block[0], /candidates: attempt\.tried\.length,/);
+  assert.match(block[0], /forms: `\$\{used\.origSender\.split\('@'\)\[1\]\}\/\$\{used\.editor\.split\('@'\)\[1\]\}`/);
+  for (const leak of ['original', 'messageSecret', 'secretEdit', 'encPayload', 'encIv', 'targetKey', 'sock.user']) {
+    assert.equal(block[0].includes(leak), false, leak);
+  }
+  // `attempt.tried` holds the ids: only its length is in the event.
+  assert.deepEqual(block[0].match(/attempt\.tried\S*/g), ['attempt.tried.length,']);
+});
+
+test('a secret-encrypted edit is still nothing to the pure router and to history backfill', () => {
+  // Decryption needs the message store, which only the live handler has.
+  // Everywhere else such a stanza reads as it always did: no text.
+  const stanza = {
+    key: { remoteJid: '111222333444555@lid', fromMe: false, id: 'EDIT1' },
+    message: {
+      messageContextInfo: {},
+      secretEncryptedMessage: { targetMessageKey: { id: 'CARD1', fromMe: true }, encPayload: Buffer.alloc(40, 1), encIv: Buffer.alloc(12, 2), secretEncType: 2 },
+    },
+    messageTimestamp: 1,
+  };
+  const observed = processIncoming(stanza, { mode: 'self-chat', observeNonSelf: true });
+  assert.equal(observed.payload.body, '');
+  const src = readFileSync(BRIDGE_PATH, 'utf-8');
+  assert.match(src, /function extractText\(msg\) \{[\s\S]{0,200}?const edit = getMessageEdit\(msg\);/);
+  assert.match(src, /function buildBackfillRecord\(msg\) \{[\s\S]{0,900}?const edit = getMessageEdit\(msg\);/);
 });
 
 test('a backfilled edit carries the fields the archive files it under', () => {

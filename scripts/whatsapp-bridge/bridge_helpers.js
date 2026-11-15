@@ -1,6 +1,6 @@
 import path from 'path';
-import { mkdirSync, writeFileSync } from 'fs';
-import { randomBytes } from 'crypto';
+import { closeSync, fchmodSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'fs';
+import { createDecipheriv, hkdfSync, randomBytes } from 'crypto';
 import { format } from 'util';
 
 export const MIME_MAP = {
@@ -172,11 +172,15 @@ export function isMultiAuthorChat(chatId) {
  * The edit is not stored as a message of its own: the message it changes is
  * what gets quoted and replied to. An edit that fails the check changes
  * nothing, and no cache entry is ever created by an edit.
+ *
+ * An edit that could not be read (`edit.unreadable`, see getIncomingEdit) gets
+ * the same verdict and is applied to nothing: there is no new text, and
+ * writing its empty one would blank the message it names.
  */
 export function applyIncomingEdit({ edit, editMsg, chatId, isGroup = false, ownIds = [], sameIdentity, messageStore, quotedMediaCache } = {}) {
   const original = edit ? messageStore?.get(edit.targetId) : null;
   const verdict = verifyMessageEdit({ original, editMsg, edit, chatId, isGroup, ownIds, sameIdentity });
-  if (!verdict.ok) return verdict;
+  if (!verdict.ok || edit.unreadable) return verdict;
   messageStore.remember(applyMessageEdit(original, edit));
   const cached = quotedMediaCache?.get(chatId, edit.targetId);
   const author = { senderId: editMsg.key.participant || chatId, fromMe: editMsg.key.fromMe };
@@ -208,7 +212,7 @@ export function cacheEntryIsBy(entry, { senderId, fromMe }, sameIdentity) {
  * message's kind leaves it untouched.
  */
 export function applyMessageEdit(original, edit) {
-  if (!original?.message || !edit || typeof edit.text !== 'string') return original;
+  if (!original?.message || !edit || edit.unreadable || typeof edit.text !== 'string') return original;
   const rewrite = (content, depth) => {
     if (!content || typeof content !== 'object' || depth > 8) return content;
     for (const envelope of ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'documentWithCaptionMessage', 'editedMessage']) {
@@ -226,6 +230,419 @@ export function applyMessageEdit(original, edit) {
     return content;
   };
   return { ...original, message: rewrite(original.message, 0) };
+}
+
+// ---------------------------------------------------------------------------
+// Secret-encrypted edits
+// ---------------------------------------------------------------------------
+//
+// WhatsApp Web (and newer clients) no longer send an edit as a plain
+// protocolMessage. They send `secretEncryptedMessage { targetMessageKey,
+// encPayload, encIv, secretEncType: MESSAGE_EDIT }`: the same edit, encrypted
+// under a key derived from the EDITED message's own secret
+// (`messageContextInfo.messageSecret`, which every recipient of that message
+// holds). Baileys 7.0.0-rc13 only knows the proto definition, so such an edit
+// reached the upsert handler with nothing readable in it and was dropped as
+// "empty". Baileys master (bb0a87e, 2026-11-13) does not decrypt it either;
+// an open pull request there (#2743) does, with the derivation below.
+//
+// The reference is whatsmeow's msgsecret.go (DecryptSecretEncryptedMessage,
+// decryptMsgSecret, generateMsgSecretKey, getOrigSenderFromKey):
+//
+//   key  = HKDF-SHA256(ikm = the original's 32-byte message secret, no salt,
+//                      info = <original message id> <original sender>
+//                             <edit sender> "Message Edit", 32 bytes)
+//   text = AES-256-GCM(key, iv = encIv (12 bytes), no additional data),
+//          encPayload = ciphertext followed by the 16-byte tag
+//   text is a serialized Message: the protocolMessage { MESSAGE_EDIT } the
+//   older form carries in the clear (sometimes in an editedMessage envelope).
+//
+// The two senders are ids without a device (`<user>@lid`, or
+// `<user>@s.whatsapp.net`), concatenated as text with no separator. The
+// construction is pinned by known-answer vectors produced by running
+// whatsmeow's own generateMsgSecretKey (bridge.native.test.mjs).
+//
+// What no source settles is WHICH form of each sender the sending client put
+// in: one person is a phone id and a @lid, and the key differs. See
+// decryptSecretMessageEdit for the order tried.
+
+// proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT. A JSON dump
+// carries the enum by name. The other values (EVENT_EDIT 1, and POLL_EDIT 4 /
+// POLL_ADD_OPTION 5, which this Baileys' proto does not even name) are not
+// handled here.
+const SECRET_ENC_TYPE_MESSAGE_EDIT = 2;
+// whatsmeow: EncSecretMessageEdit.
+const SECRET_EDIT_USE_CASE = 'Message Edit';
+const MESSAGE_SECRET_BYTES = 32;
+const GCM_IV_BYTES = 12;
+const GCM_TAG_BYTES = 16;
+
+/** The most (original sender, edit sender) combinations one edit is tried with. */
+export const SECRET_EDIT_MAX_CANDIDATES = 8;
+/** The most lines the debug capture of undecryptable edits ever holds. */
+export const SECRET_EDIT_CAPTURE_LIMIT = 50;
+
+// Bytes as Baileys delivers them (Uint8Array), or as a capture or a JSON dump
+// holds them (base64 text, or a serialized Buffer). Empty counts as absent.
+function toBytes(value) {
+  let bytes = null;
+  if (value instanceof Uint8Array) bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  else if (typeof value === 'string') bytes = Buffer.from(value, 'base64');
+  else if (value && value.type === 'Buffer' && Array.isArray(value.data)) bytes = Buffer.from(value.data);
+  return bytes && bytes.length ? bytes : null;
+}
+
+// whatsmeow's JID.ToNonAD().String() for a person: `<user>@<server>`, the
+// device (`:7`) and agent (`.0`) dropped. '' for anything that is not a
+// person's id (a group, a channel, free text), so it can never enter a key.
+const PERSON_ID_RE = /^(\d+)(?:\.\d+)?(?::\d+)?@(s\.whatsapp\.net|c\.us|lid|hosted|hosted\.lid)$/;
+function nonAdPersonId(value) {
+  const match = PERSON_ID_RE.exec(String(value || '').trim());
+  if (!match) return '';
+  return `${match[1]}@${match[2] === 'c.us' ? 's.whatsapp.net' : match[2]}`;
+}
+
+function idServer(id) {
+  return String(id || '').split('@')[1] || '';
+}
+
+/**
+ * The ids the author of a stanza may be known by, the one the stanza itself
+ * was addressed with first (whatsmeow's Info.Sender), then the other form
+ * Baileys 7 carries beside it (key.participantAlt in a many-author chat,
+ * key.remoteJidAlt in a direct one).
+ *
+ * Our own stanzas name no sender in a direct chat. whatsmeow takes the `from`
+ * attribute; Baileys keeps only what that attribute was shaped like
+ * (key.addressingMode), so our @lid goes first when the stanza was
+ * LID-addressed, or when it does not say and the chat is a @lid, and our phone
+ * id first otherwise.
+ */
+function authorIdForms(key, { ownId, ownLid } = {}) {
+  if (!key) return [];
+  const chat = String(key.remoteJid || '');
+  const ownPhone = nonAdPersonId(ownId);
+  const ownHidden = nonAdPersonId(ownLid);
+  if (isMultiAuthorChat(chat)) {
+    return uniqueStrings([
+      nonAdPersonId(key.participant),
+      nonAdPersonId(key.participantAlt),
+      ...(key.fromMe ? [ownHidden, ownPhone] : []),
+    ]);
+  }
+  if (key.fromMe) {
+    const lidFirst = key.addressingMode ? key.addressingMode === 'lid' : chat.endsWith('@lid');
+    return uniqueStrings(lidFirst ? [ownHidden, ownPhone] : [ownPhone, ownHidden]);
+  }
+  return uniqueStrings([
+    nonAdPersonId(key.participant) || nonAdPersonId(chat),
+    nonAdPersonId(key.remoteJidAlt),
+    nonAdPersonId(key.participantAlt),
+  ]);
+}
+
+// Where a stored message keeps its secret. whatsmeow reads the outermost
+// message's messageContextInfo; the peeled content and the history-sync field
+// are looked at after it, as the poll code here already does.
+function messageSecretOf(original) {
+  const content = original?.message || {};
+  return toBytes(content.messageContextInfo?.messageSecret)
+    || toBytes(unwrapMessageEnvelopes(content)?.messageContextInfo?.messageSecret)
+    || toBytes(original?.messageSecret)
+    || null;
+}
+
+// One derivation and one authenticated decryption. null when the tag does not
+// verify (wrong ids, wrong secret, or a payload that was altered).
+function openSecretEdit({ secret, targetId, origSender, editor, iv, payload }) {
+  try {
+    const info = Buffer.from(`${targetId}${origSender}${editor}${SECRET_EDIT_USE_CASE}`, 'utf8');
+    const key = Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), info, 32));
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(payload.subarray(payload.length - GCM_TAG_BYTES));
+    return Buffer.concat([decipher.update(payload.subarray(0, payload.length - GCM_TAG_BYTES)), decipher.final()]);
+  } catch {
+    return null;
+  }
+}
+
+// The decrypted content as an edit of `targetKey`, or why it is not one. An
+// inner edit that names no message is taken to name the envelope's (the key
+// it was encrypted under is bound to that id); one that names another message
+// is refused, since every reader downstream goes by the inner name.
+function secretEditContent(inner, targetKey) {
+  const protocol = unwrapMessageEnvelopes(inner)?.protocolMessage;
+  const isEdit = !!protocol?.editedMessage
+    && (protocol.type === MESSAGE_EDIT_TYPE || protocol.type === 'MESSAGE_EDIT');
+  if (!isEdit) return { reason: 'not_an_edit' };
+  if (!protocol.key?.id) {
+    return {
+      content: {
+        protocolMessage: { type: MESSAGE_EDIT_TYPE, key: { ...targetKey }, editedMessage: protocol.editedMessage },
+      },
+    };
+  }
+  if (protocol.key.id !== targetKey.id) return { reason: 'target_mismatch' };
+  return { content: inner };
+}
+
+/**
+ * The envelope of a secret-encrypted EDIT, or null when `msg` is anything
+ * else, a secret-encrypted message of another kind included (an event or poll
+ * edit: those are left exactly as they were).
+ *
+ * Returns { targetId, targetKey, secretEncType, encPayload, encIv }. One that
+ * names no message cannot be an edit of anything and is null as well.
+ */
+export function getSecretMessageEdit(msg) {
+  const envelope = unwrapMessageEnvelopes(msg?.message || {})?.secretEncryptedMessage;
+  if (!envelope) return null;
+  if (envelope.secretEncType !== SECRET_ENC_TYPE_MESSAGE_EDIT && envelope.secretEncType !== 'MESSAGE_EDIT') return null;
+  const targetKey = envelope.targetMessageKey;
+  if (!targetKey?.id || typeof targetKey.id !== 'string') return null;
+  return {
+    targetId: targetKey.id,
+    targetKey,
+    secretEncType: envelope.secretEncType,
+    encPayload: envelope.encPayload,
+    encIv: envelope.encIv,
+  };
+}
+
+/**
+ * The edit `msg` is, in either form: a readable one (getMessageEdit; a
+ * secret-encrypted edit that decrypted has become one, see
+ * decryptSecretMessageEdit), or a secret-encrypted edit still encrypted.
+ *
+ * The second kind has the same fields with nothing in them, plus
+ * `unreadable: true`: { targetId, targetChat, text: '', content: {},
+ * unreadable: true }. It says THAT a message was edited and which one, not
+ * what it says now, and must never be applied to anything.
+ */
+export function getIncomingEdit(msg) {
+  const readable = getMessageEdit(msg);
+  if (readable) return readable;
+  const secret = getSecretMessageEdit(msg);
+  if (!secret) return null;
+  return { targetId: secret.targetId, targetChat: secret.targetKey.remoteJid || null, text: '', content: {}, unreadable: true };
+}
+
+/**
+ * Decrypt a secret-encrypted edit into the stanza it stands for.
+ *
+ *   msg          the stanza as Baileys upserted it (its key says who sent it)
+ *   original     the message it edits, from the bridge's message store
+ *   ownId/ownLid sock.user.id / sock.user.lid
+ *   decodeMessage  bytes -> Message (proto.Message.decode; injected so this
+ *                  module stays free of Baileys)
+ *   alternateId  optional: a person's other id (phone id <-> @lid) from the
+ *                session's mapping files, '' when unknown. Only called once
+ *                every id the two stanzas carry has failed.
+ *
+ * Returns { ok: true, message, tried, used }: `message` is `msg` with the
+ * decrypted content in place of the envelope, which getMessageEdit and
+ * everything after it read as an ordinary edit. Or { ok: false, reason,
+ * tried }, reason one of:
+ *   'not_message_edit'   not a secret-encrypted edit at all
+ *   'malformed'          no payload, or an IV that is not 12 bytes
+ *   'unknown_original'   the edited message is not in the store
+ *   'no_message_secret'  it is, and carries no secret
+ *   'bad_message_secret' its secret is not 32 bytes
+ *   'no_sender'          the stanza names no person as its sender
+ *   'auth_failed'        no combination of ids authenticated the payload
+ *   'undecodable'        it decrypted, and is not a Message
+ *   'not_an_edit'        it decrypted to something that is not an edit
+ *   'target_mismatch'    it decrypted to an edit of a different message
+ * (the last three carry `used`, and the last two `decryptedKeys`: the field
+ * names of what came out, never its content).
+ *
+ * `tried` lists every { origSender, editor, source } combination, in order;
+ * `used` is the index of the one that authenticated.
+ *
+ * THE ORDER, at most SECRET_EDIT_MAX_CANDIDATES combinations, never a search:
+ *
+ *  1. 'whatsmeow'        whatsmeow's first try. The edit sender is the id the
+ *     edit stanza was addressed with (Info.Sender). The original sender is
+ *     read from the envelope's target key (getOrigSenderFromKey): that same
+ *     id when the key says fromMe (it is written from the sender's side, and
+ *     one edits one's own messages); otherwise the key's remoteJid in a
+ *     direct chat and its participant in a many-author one.
+ *  2. 'whatsmeow_stored' whatsmeow's second try: the original sender is the
+ *     id the ORIGINAL arrived with (the sender its secret was stored under),
+ *     when that differs.
+ *  3. 'alternate'        beyond whatsmeow, which never varies the edit sender:
+ *     the other form of either id as the two stanzas carry it
+ *     (key.remoteJidAlt / key.participantAlt, our own two ids), both sides in
+ *     the same form before mixed ones. Baileys' pull request #2743 tries
+ *     these combinations too.
+ *  4. 'mapped'           the same with ids from `alternateId`.
+ *
+ * A PASS HERE SAYS NOTHING ABOUT WHO MAY EDIT. Everyone in a chat holds the
+ * secret of every message in it, and in step 1 the "original sender" is
+ * simply whoever sent the edit: any member of a group can produce an edit of
+ * someone else's message that decrypts. The result goes through the same
+ * author check as a plain edit (verifyMessageEdit), which is what refuses it.
+ */
+export function decryptSecretMessageEdit({ msg, original, ownId, ownLid, decodeMessage, alternateId } = {}) {
+  const tried = [];
+  const fail = (reason, extra = {}) => ({ ok: false, reason, tried, ...extra });
+
+  const envelope = getSecretMessageEdit(msg);
+  if (!envelope || !msg?.key) return fail('not_message_edit');
+  const payload = toBytes(envelope.encPayload);
+  const iv = toBytes(envelope.encIv);
+  if (!payload || payload.length < GCM_TAG_BYTES || !iv || iv.length !== GCM_IV_BYTES) return fail('malformed');
+  if (!original?.key) return fail('unknown_original');
+  const secret = messageSecretOf(original);
+  if (!secret) return fail('no_message_secret');
+  if (secret.length !== MESSAGE_SECRET_BYTES) return fail('bad_message_secret');
+
+  const own = { ownId, ownLid };
+  const editorForms = authorIdForms(msg.key, own);
+  if (!editorForms.length) return fail('no_sender');
+
+  let plaintext = null;
+  const seen = new Set();
+  const attempt = (origSender, editor, source) => {
+    if (plaintext !== null || !origSender || !editor || tried.length >= SECRET_EDIT_MAX_CANDIDATES) return;
+    const pair = `${origSender}|${editor}`;
+    if (seen.has(pair)) return;
+    seen.add(pair);
+    tried.push({ origSender, editor, source });
+    plaintext = openSecretEdit({ secret, targetId: envelope.targetId, origSender, editor, iv, payload });
+  };
+  // Every pairing of two short lists, both sides in the same form (@lid with
+  // @lid, phone with phone) before the mixed ones.
+  const sweep = (origSenders, editors, source) => {
+    const pairs = [];
+    for (const editor of editors) for (const origSender of origSenders) pairs.push([origSender, editor]);
+    const mixed = ([origSender, editor]) => (idServer(origSender) === idServer(editor) ? 0 : 1);
+    pairs.sort((a, b) => mixed(a) - mixed(b));
+    for (const [origSender, editor] of pairs) attempt(origSender, editor, source);
+  };
+
+  const editor = editorForms[0];
+  const target = envelope.targetKey;
+  const named = target.fromMe
+    ? editor
+    : nonAdPersonId(isMultiAuthorChat(msg.key.remoteJid) ? target.participant : target.remoteJid);
+  const storedForms = authorIdForms(original.key, own);
+
+  attempt(named, editor, 'whatsmeow');
+  attempt(storedForms[0], editor, 'whatsmeow_stored');
+  const origForms = uniqueStrings([named, ...storedForms, ...(target.fromMe ? editorForms : [])]);
+  sweep(origForms, editorForms, 'alternate');
+  if (plaintext === null && typeof alternateId === 'function') {
+    const other = (id) => {
+      try { return nonAdPersonId(alternateId(id)); } catch { return ''; }
+    };
+    const widen = (forms) => uniqueStrings([...forms, ...forms.map(other)]);
+    sweep(widen(origForms), widen(editorForms), 'mapped');
+  }
+  if (plaintext === null) return fail('auth_failed');
+
+  const used = tried.length - 1;
+  let inner = null;
+  try {
+    inner = typeof decodeMessage === 'function' ? decodeMessage(plaintext) : null;
+  } catch {
+    inner = null;
+  }
+  if (!inner || typeof inner !== 'object') return fail('undecodable', { used });
+  const { content, reason } = secretEditContent(inner, target);
+  if (!content) return fail(reason, { used, decryptedKeys: Object.keys(inner) });
+  // As whatsmeow does: the decrypted message inherits the envelope's context
+  // info when it brought none of its own.
+  const outerContext = msg.message?.messageContextInfo;
+  if (outerContext && !content.messageContextInfo) content.messageContextInfo = outerContext;
+  return { ok: true, message: { ...msg, message: content }, tried, used };
+}
+
+/**
+ * Everything needed to redo, offline, the derivation of a secret-encrypted
+ * edit that did not decrypt: one line of the debug capture.
+ *
+ * It holds the original's message secret and the ids of both people, so it is
+ * built only when the capture is on (see appendSecretEditCapture) and goes
+ * nowhere but that file. No message text is in it.
+ *
+ * Beyond what the derivation takes today it records what would explain a
+ * scheme that differs from it: the field names of each message and of its
+ * context info (a card whose context info holds no `messageSecret` is the
+ * whole answer), and the edit stanza's own secret.
+ */
+export function buildSecretEditCapture({ msg, original, ownId, ownLid, attempt, now = new Date() } = {}) {
+  const envelope = unwrapMessageEnvelopes(msg?.message || {})?.secretEncryptedMessage || {};
+  const base64 = (value) => {
+    const bytes = toBytes(value);
+    return bytes ? bytes.toString('base64') : null;
+  };
+  // Field names that are set (a decoded protobuf lists its empty repeated
+  // fields too).
+  const present = (object) => Object.keys(object || {})
+    .filter(name => object[name] != null && !(Array.isArray(object[name]) && object[name].length === 0));
+  const seconds = (value) => {
+    if (typeof value === 'number') return value;
+    if (value && typeof value.toNumber === 'function') return value.toNumber();
+    return value == null ? null : Number(value) || null;
+  };
+  return {
+    at: now.toISOString(),
+    reason: attempt?.reason || null,
+    key: { ...(msg?.key || {}) },
+    messageTimestamp: seconds(msg?.messageTimestamp),
+    messageKeys: present(msg?.message),
+    contextInfoKeys: present(msg?.message?.messageContextInfo),
+    messageSecret: base64(msg?.message?.messageContextInfo?.messageSecret),
+    secretEncType: envelope.secretEncType ?? null,
+    targetMessageKey: envelope.targetMessageKey ? { ...envelope.targetMessageKey } : null,
+    encPayload: base64(envelope.encPayload),
+    encIv: base64(envelope.encIv),
+    original: original?.key
+      ? {
+          key: { ...original.key },
+          messageTimestamp: seconds(original.messageTimestamp),
+          messageKeys: present(original.message),
+          contextInfoKeys: present(original.message?.messageContextInfo),
+          messageSecret: base64(messageSecretOf(original)),
+        }
+      : null,
+    own: { id: ownId || null, lid: ownLid || null },
+    tried: attempt?.tried || [],
+    ...(typeof attempt?.used === 'number' ? { used: attempt.used } : {}),
+    ...(attempt?.decryptedKeys ? { decryptedKeys: attempt.decryptedKeys } : {}),
+  };
+}
+
+/**
+ * Append one record to the debug capture: a JSON line in a file only its
+ * owner can read (0600), never more than `limit` lines in all. Does nothing
+ * unless `enabled` (the bridge's debug switch): in normal operation no key
+ * material is ever written anywhere. Returns whether a line was written; a
+ * capture that cannot be written is not an error worth failing a message for.
+ */
+export function appendSecretEditCapture({ enabled, file, record, limit = SECRET_EDIT_CAPTURE_LIMIT } = {}) {
+  if (!enabled || !file || !record) return false;
+  try {
+    let lines = 0;
+    try {
+      lines = readFileSync(file, 'utf8').split('\n').filter(Boolean).length;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return false;
+    }
+    if (lines >= limit) return false;
+    const fd = openSync(file, 'a', 0o600);
+    try {
+      // The mode above only counts when the file is created here.
+      fchmodSync(fd, 0o600);
+      writeSync(fd, `${JSON.stringify(record)}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function getMessageContent(msg) {
@@ -653,8 +1070,9 @@ export async function extractBridgeEvent({
   lookupQuotedMedia,
 }) {
   // An edit is read from the content it carries, never downloaded: a caption
-  // edit names the media kind but brings no file.
-  const edit = getMessageEdit(msg);
+  // edit names the media kind but brings no file. One still encrypted (see
+  // getIncomingEdit) carries nothing readable at all.
+  const edit = getIncomingEdit(msg);
   const messageContent = edit ? edit.content : getMessageContent(msg);
   const contextInfo = getContextInfo(messageContent);
   const mentionedIds = Array.from(new Set((contextInfo?.mentionedJid || []).map(normalizeWhatsAppId).filter(Boolean)));
@@ -730,7 +1148,7 @@ export async function extractBridgeEvent({
 
   if (edit) {
     body = edit.text;
-    nativeType = 'protocolMessage';
+    nativeType = edit.unreadable ? 'secretEncryptedMessage' : 'protocolMessage';
   } else if (messageContent.conversation) {
     body = messageContent.conversation;
     nativeType = 'conversation';
@@ -876,7 +1294,10 @@ export async function extractBridgeEvent({
     timestamp: msg.messageTimestamp,
     // Present only on an edit, so every other event keeps its exact shape:
     // messageId is the edit's own id, editedMessageId the message it changes.
+    // editUnreadable is present only on an edit whose new content could not be
+    // decrypted: its empty body means "unknown", never "the text is now empty".
     ...(edit ? { isEdit: true, editedMessageId: edit.targetId } : {}),
+    ...(edit?.unreadable ? { editUnreadable: true } : {}),
   };
 }
 

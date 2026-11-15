@@ -6,30 +6,37 @@
  */
 
 import { strict as assert } from 'node:assert';
-import { createHash } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { generateWAMessage, getAggregateVotesInPollMessage } from '@whiskeysockets/baileys';
+import { generateWAMessage, getAggregateVotesInPollMessage, proto } from '@whiskeysockets/baileys';
 
 import {
   addMentions,
+  appendSecretEditCapture,
   applyIncomingEdit,
   applyMessageEdit,
   buildPollPayload,
   buildReplyFallbackQuote,
+  buildSecretEditCapture,
   buildTextSendPayload,
   cacheEntryIsBy,
   createBoundedMessageStore,
   createQuotedMediaCache,
+  decryptSecretMessageEdit,
   extractBridgeEvent,
+  getIncomingEdit,
   getMessageEdit,
+  getSecretMessageEdit,
   inboundReadReceiptKeys,
   isMultiAuthorChat,
   mediaPayloadForFile,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
   REPLY_FALLBACK_MAX_CHARS,
+  SECRET_EDIT_CAPTURE_LIMIT,
+  SECRET_EDIT_MAX_CANDIDATES,
   sendResponseBody,
   verifyMessageEdit,
 } from './bridge_helpers.js';
@@ -1196,6 +1203,684 @@ import {
   const plain = await built(guide, reply({ messageStore: empty() }));
   assert.ok(!plain.contextInfo?.stanzaId);
   console.log('  ✓ Baileys builds a native reply from a fallback quote: card id, author, no foreign chat');
+}
+
+// -- secret-encrypted edits -------------------------------------------------
+//
+// WhatsApp Web sends an edit as secretEncryptedMessage { MESSAGE_EDIT }: the
+// protocolMessage edit of the older form, encrypted under a key derived from
+// the edited message's own secret. No real one has been captured yet, so:
+//
+//  - the construction (HKDF, the info string, GCM, no additional data, the
+//    serialized Message inside) is pinned by three known-answer vectors made by
+//    whatsmeow itself: a _test.go dropped into a copy of
+//    go.mau.fi/whatsmeow@v0.0.0-20261110152934-c88388f983b4 that calls its
+//    unexported generateMsgSecretKey(EncSecretMessageEdit, ...) and
+//    gcmutil.Encrypt over a proto.Marshal'ed waE2E.Message;
+//  - everything else is a round trip against an ENCRYPT side that exists only
+//    in this file, written independently of the helper (HKDF by hand from
+//    HMAC, not hkdfSync) and checked against those same vectors.
+//
+// What neither can show is which id forms a real client puts in the key.
+{
+  const decodeMessage = (bytes) => proto.Message.decode(bytes);
+  // A message as Baileys delivers it: decoded protobuf, bytes as Buffers.
+  const live = (content) => proto.Message.decode(proto.Message.encode(content).finish());
+
+  const hkdfByHand = (secret, info) => {
+    const prk = createHmac('sha256', Buffer.alloc(32)).update(secret).digest();
+    return createHmac('sha256', prk).update(Buffer.concat([info, Buffer.from([1])])).digest();
+  };
+  const seal = ({ secret, targetId, origSender, editor, plaintext, iv = randomBytes(12) }) => {
+    const key = hkdfByHand(secret, Buffer.from(`${targetId}${origSender}${editor}Message Edit`, 'utf8'));
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    return { encPayload: Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]), encIv: iv };
+  };
+  // What the sending client encrypts: the edit of the older form. Its key is
+  // written from the sender's side (fromMe, and the chat as the sender sees it).
+  const editPlaintext = (targetId, chatAsSenderSeesIt, edited) => proto.Message.encode({
+    protocolMessage: {
+      key: { remoteJid: chatAsSenderSeesIt, fromMe: true, id: targetId },
+      type: 14,
+      editedMessage: edited,
+      timestampMs: 1794787200000,
+    },
+  }).finish();
+  const secretStanza = ({ key, targetKey, sealed, secretEncType = 2 }) => ({
+    key,
+    pushName: 'Guide',
+    messageTimestamp: 1794787300,
+    message: live({
+      messageContextInfo: { messageSecret: Buffer.alloc(32, 0xee) },
+      secretEncryptedMessage: { targetMessageKey: targetKey, encPayload: sealed.encPayload, encIv: sealed.encIv, secretEncType },
+    }),
+  });
+
+  const contactLid = '111222333444555@lid';
+  const contactPn = '5511999990000@s.whatsapp.net';
+  const ownId = '5521988887777:12@s.whatsapp.net';
+  const ownLid = '999888777666555:12@lid';
+  const ownPn = '5521988887777@s.whatsapp.net';
+  const ownHidden = '999888777666555@lid';
+  const botIds = [ownPn, ownHidden];
+  const people = [[contactLid, contactPn], [ownHidden, ownPn]];
+  const sameIdentity = (a, b) => people.some(pair => pair.includes(a) && pair.includes(b));
+
+  // -- known answers from whatsmeow ----------------------------------------
+  const whatsmeowVectors = [
+    {
+      // The editor was handed to whatsmeow WITH a device (111222333444555:7@lid):
+      // ToNonAD drops it before the id enters the key.
+      origMsgId: '3EB0A1B2C3D4E5F60718',
+      origSender: '111222333444555@lid',
+      editor: '111222333444555@lid',
+      editorAsReceived: '111222333444555:7@lid',
+      chatAsSenderSeesIt: '999888777666555@lid',
+      messageSecret: 'EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8=',
+      encIv: 'oKGio6Slpqeoqaqr',
+      derivedKey: 'SksAhMxMbRqQmfxTwpOFtbX6v2QJr7cIeAju/y1XpRA=',
+      encPayload: 'p107PnlrgukH7zBYHligcIbK9XnHsziOaaUxJ1R+rJ3dy++KsvOpFDhX2wTjnwQk6BG2qBBLWs7Twq1Na08ds6r1/yU+dFjm9GuUpjcPmyOJh6dVYjgOfTklZrHsNprBXABvfZXaD33Y',
+      plaintext: 'YlcKLQoTOTk5ODg4Nzc3NjY2NTU1QGxpZBABGhQzRUIwQTFCMkMzRDRFNUY2MDcxOBAOch0KG3doYXRzbWVvdyBzYXlzOiBlZGl0ZWQgdGV4dHiAmJ2NnjQ=',
+      text: 'whatsmeow says: edited text',
+      original: { conversation: 'whatsmeow says: text' },
+    },
+    {
+      origMsgId: '3EB0FFEEDDCCBBAA9988',
+      origSender: '5511999990000@s.whatsapp.net',
+      editor: '5511999990000@s.whatsapp.net',
+      editorAsReceived: '5511999990000@s.whatsapp.net',
+      chatAsSenderSeesIt: '5521988887777@s.whatsapp.net',
+      messageSecret: 'QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=',
+      encIv: 'AQIDBAUGBwgJCgsM',
+      derivedKey: 'vIfgC2m2BNYi0+blMLXNvbdcu720U1ftJfIyqcZfjgc=',
+      encPayload: 'q707ouPwM7nmlb7umWEG/HnESicCePDDW0Lze9EiEEEK+xdSC2S0SMJaAWhL8hVRqug7VcBe5beJdzgHMmSuNijMSgWwBba4nkIL1poV5pck3M9mZxRbUtBwYQVU50bGfQQhzJrEYqdcDs9xzxV8DmOtveOkjA==',
+      plaintext: 'YmQKNgocNTUyMTk4ODg4Nzc3N0BzLndoYXRzYXBwLm5ldBABGhQzRUIwRkZFRUREQ0NCQkFBOTk4OBAOciEaHxodSG9yw6FyaW86ICozOjEwIMOgcyA0OjEwIGhycyp4gJidjZ40',
+      text: 'Horário: *3:10 às 4:10 hrs*',
+      original: { imageMessage: { caption: 'Horário: a confirmar', mimetype: 'image/jpeg' } },
+    },
+    {
+      // The two ids differ (the original arrived under the phone id, the edit
+      // under the @lid): this is the vector that pins their ORDER in the key,
+      // and it opens on whatsmeow's second try.
+      origMsgId: '3EB00102030405060708',
+      origSender: '5511999990000@s.whatsapp.net',
+      editor: '111222333444555@lid',
+      editorAsReceived: '111222333444555@lid',
+      chatAsSenderSeesIt: '999888777666555@lid',
+      messageSecret: 'cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=',
+      encIv: 'MzQ1Njc4OTo7PD0+',
+      derivedKey: 'pfPyX5bIzy+ZUKzAff0e3SDgfkb7MaBYuvmvtbdtzIE=',
+      encPayload: 'uW8pPWPu6Q0nWFFdf6xvIs2PzGnUfyhBtga1cXfWcLaBBe9VV1Ag2RvJR8ZOw29MvWaPWYffE/lH3JKOP5BvdAYNRZYxTqOHFZ2UgME1aNyxTWVQ+AFI2xtUOEQNbhsk2aBRLaJZzAEWlQVrwrzH3I1wK/4K9luh',
+      plaintext: 'YmYKLQoTOTk5ODg4Nzc3NjY2NTU1QGxpZBABGhQzRUIwMDEwMjAzMDQwNTA2MDcwOBAOciwyKgoob3JkZW06IHF1ZW0gZXNjcmV2ZXUsIGRlcG9pcyBxdWVtIGVkaXRvdXiAmJ2NnjQ=',
+      text: 'ordem: quem escreveu, depois quem editou',
+      original: { extendedTextMessage: { text: 'ordem' } },
+      secondTry: true,
+    },
+  ];
+  for (const v of whatsmeowVectors) {
+    const b64 = (text) => Buffer.from(text, 'base64');
+    const msg = secretStanza({
+      key: { remoteJid: v.editorAsReceived, fromMe: false, id: 'EDIT-KAT' },
+      targetKey: { remoteJid: v.chatAsSenderSeesIt, fromMe: true, id: v.origMsgId },
+      sealed: { encPayload: b64(v.encPayload), encIv: b64(v.encIv) },
+    });
+    const original = {
+      key: { remoteJid: v.origSender, fromMe: false, id: v.origMsgId },
+      message: live({ ...v.original, messageContextInfo: { messageSecret: b64(v.messageSecret) } }),
+    };
+    const out = decryptSecretMessageEdit({ msg, original, ownId, ownLid, decodeMessage });
+    assert.equal(out.ok, true, out.reason);
+    assert.deepEqual(out.tried, v.secondTry
+      ? [{ origSender: v.editor, editor: v.editor, source: 'whatsmeow' }, { origSender: v.origSender, editor: v.editor, source: 'whatsmeow_stored' }]
+      : [{ origSender: v.origSender, editor: v.editor, source: 'whatsmeow' }]);
+    assert.equal(out.used, out.tried.length - 1);
+    const edit = getMessageEdit(out.message);
+    assert.equal(edit.targetId, v.origMsgId);
+    assert.equal(edit.targetChat, v.chatAsSenderSeesIt);
+    assert.equal(edit.text, v.text);
+    assert.equal(out.message.key, msg.key, 'the stanza keeps its own key: it is still that sender\'s edit');
+    // The encrypt side used for every round trip below is whatsmeow's too:
+    // same key, same bytes on the wire.
+    assert.equal(hkdfByHand(b64(v.messageSecret), Buffer.from(`${v.origMsgId}${v.origSender}${v.editor}Message Edit`)).toString('base64'), v.derivedKey);
+    const resealed = seal({ secret: b64(v.messageSecret), targetId: v.origMsgId, origSender: v.origSender, editor: v.editor, plaintext: b64(v.plaintext), iv: b64(v.encIv) });
+    assert.equal(resealed.encPayload.toString('base64'), v.encPayload);
+  }
+  console.log('  ✓ secret edits: three known-answer vectors made by whatsmeow decrypt (text, image caption; @lid, phone, one of each)');
+
+  // -- the handler's steps, in its order -------------------------------------
+  // (bridge.test.mjs pins that the live handler takes these same steps.)
+  const handle = async (received, { messageStore, quotedMediaCache, alternateId, debug } = {}) => {
+    let msg = received;
+    const chatId = msg.key.remoteJid;
+    const isGroup = chatId.endsWith('@g.us');
+    let attempt = null;
+    const secretEdit = getSecretMessageEdit(msg);
+    if (secretEdit) {
+      const original = messageStore.get(secretEdit.targetId);
+      attempt = decryptSecretMessageEdit({ msg, original, ownId, ownLid, decodeMessage, alternateId });
+      if (attempt.ok) {
+        msg = attempt.message;
+      } else if (debug?.enabled) {
+        appendSecretEditCapture({ ...debug, record: buildSecretEditCapture({ msg, original, ownId, ownLid, attempt }) });
+      }
+    }
+    const senderId = msg.key.participant || chatId;
+    const event = await extractBridgeEvent({ msg, chatId, senderId, senderNumber: senderId.replace(/@.*/, ''), botIds, isGroup });
+    const edit = event.isEdit ? getIncomingEdit(msg) : null;
+    if (edit) {
+      const verdict = applyIncomingEdit({ edit, editMsg: msg, chatId, isGroup, ownIds: botIds, sameIdentity, messageStore, quotedMediaCache });
+      if (!verdict.ok && verdict.reason !== 'unknown_original') return { attempt, refused: verdict.reason };
+      event.editAuthorVerified = verdict.ok;
+      event.observe_only = true;
+    }
+    if (!event.body && !event.hasMedia && !event.quotedMediaUrls.length && !event.editUnreadable) return { attempt, dropped: 'empty', event };
+    return { attempt, event };
+  };
+
+  const cardSecret = Buffer.alloc(32, 7);
+  const cardImage = { url: 'https://mmg.example/card', mimetype: 'image/jpeg', mediaKey: Buffer.alloc(32, 1), caption: 'Radiator Springs Racers' };
+  // A fresh pair of stores holding one image card from the contact, as the
+  // handler leaves them after an ordinary message.
+  const holdingCard = (cardKey = { remoteJid: contactLid, remoteJidAlt: contactPn, fromMe: false, id: 'CARD0001', addressingMode: 'lid' }, secret = cardSecret) => {
+    const messageStore = createBoundedMessageStore(8);
+    const quotedMediaCache = createQuotedMediaCache(8);
+    const card = {
+      key: cardKey,
+      pushName: 'Guide',
+      messageTimestamp: 1794787000,
+      message: live({ imageMessage: cardImage, ...(secret ? { messageContextInfo: { messageSecret: secret } } : {}) }),
+    };
+    messageStore.remember(card);
+    quotedMediaCache.remember(cardKey.remoteJid, cardKey.id, {
+      body: cardImage.caption, hasMedia: true, mediaType: 'image', mediaUrls: ['/cache/img_card.jpg'],
+      senderId: cardKey.participant || cardKey.remoteJid, fromMe: Boolean(cardKey.fromMe),
+    });
+    return { messageStore, quotedMediaCache, card };
+  };
+  const untouched = ({ messageStore, quotedMediaCache, card }) => {
+    assert.equal(messageStore.get(card.key.id), card, 'the stored message is the very object it was');
+    assert.equal(messageStore.get(card.key.id).message.imageMessage.caption, cardImage.caption);
+    assert.equal(quotedMediaCache.get(card.key.remoteJid, card.key.id).body, cardImage.caption);
+  };
+  const newCaption = 'Horário: *3:10 às 4:10 hrs*';
+  const captionEdit = { imageMessage: { caption: newCaption } };
+  const lidDmKey = { remoteJid: contactLid, remoteJidAlt: contactPn, fromMe: false, id: 'EDIT0001', addressingMode: 'lid' };
+  const targetKey = { remoteJid: ownHidden, fromMe: true, id: 'CARD0001' };
+  const sealedCaption = (origSender, editor, secret = cardSecret, edited = captionEdit, chatAsSenderSeesIt = ownHidden) => seal({
+    secret, targetId: 'CARD0001', origSender, editor, plaintext: editPlaintext('CARD0001', chatAsSenderSeesIt, edited),
+  });
+  // The same edit in the older, readable form: what the event must equal.
+  const plainStanza = (key, edited, chatAsSenderSeesIt = ownHidden) => ({
+    key,
+    pushName: 'Guide',
+    messageTimestamp: 1794787300,
+    message: live({ protocolMessage: { key: { remoteJid: chatAsSenderSeesIt, fromMe: true, id: 'CARD0001' }, type: 14, editedMessage: edited, timestampMs: 1794787200000 } }),
+  });
+  const plainEvent = async (key, edited, chatAsSenderSeesIt) => {
+    const s = holdingCard();
+    return (await handle(plainStanza(key, edited, chatAsSenderSeesIt), s)).event;
+  };
+
+  // -- the live case: an image caption edited in a @lid direct chat ----------
+  {
+    const s = holdingCard();
+    const stanza = secretStanza({ key: lidDmKey, targetKey, sealed: sealedCaption(contactLid, contactLid) });
+    const out = await handle(stanza, s);
+    assert.equal(out.attempt.ok, true);
+    assert.deepEqual(out.attempt.tried, [{ origSender: contactLid, editor: contactLid, source: 'whatsmeow' }]);
+    assert.deepEqual(out.event, await plainEvent(lidDmKey, captionEdit), 'the same event as the readable form of that edit');
+    assert.equal(out.event.isEdit, true);
+    assert.equal(out.event.editedMessageId, 'CARD0001');
+    assert.equal(out.event.messageId, 'EDIT0001');
+    assert.equal(out.event.body, newCaption);
+    assert.equal(out.event.hasMedia, false, 'an edit brings no file');
+    assert.equal(out.event.nativeType, 'protocolMessage');
+    assert.equal(out.event.editAuthorVerified, true);
+    assert.equal(out.event.observe_only, true);
+    assert.equal('editUnreadable' in out.event, false);
+    // As in whatsmeow, the decrypted message inherits the envelope's context
+    // info when it brought none; the stanza itself is not altered.
+    assert.deepEqual(Buffer.from(out.attempt.message.message.messageContextInfo.messageSecret), Buffer.alloc(32, 0xee));
+    assert.deepEqual(Object.keys(stanza.message), ['messageContextInfo', 'secretEncryptedMessage']);
+    // Applied as the readable form is: new caption, the media it always had.
+    const stored = s.messageStore.get('CARD0001');
+    assert.equal(stored.message.imageMessage.caption, newCaption);
+    assert.equal(stored.message.imageMessage.url, cardImage.url);
+    assert.deepEqual(Buffer.from(stored.message.imageMessage.mediaKey), cardImage.mediaKey);
+    assert.deepEqual(s.quotedMediaCache.get(contactLid, 'CARD0001'), {
+      body: newCaption, hasMedia: true, mediaType: 'image', mediaUrls: ['/cache/img_card.jpg'], senderId: contactLid, fromMe: false,
+    });
+    // The edit is not a message of its own, and the card keeps its secret: a
+    // second edit of it decrypts too.
+    assert.equal(s.messageStore.get('EDIT0001'), null);
+    const again = await handle(secretStanza({
+      key: { ...lidDmKey, id: 'EDIT0002' }, targetKey,
+      sealed: sealedCaption(contactLid, contactLid, cardSecret, { imageMessage: { caption: 'Horário: *3:40 às 4:40 hrs*' } }),
+    }), s);
+    assert.equal(again.event.body, 'Horário: *3:40 às 4:40 hrs*');
+    assert.equal(s.messageStore.get('CARD0001').message.imageMessage.caption, 'Horário: *3:40 às 4:40 hrs*');
+    console.log('  ✓ secret edits: an image-caption edit in a @lid chat decrypts into the event and the store change of a readable edit');
+  }
+
+  // -- a text edit, and a phone-addressed chat --------------------------------
+  {
+    const textKey = { remoteJid: contactPn, remoteJidAlt: contactLid, fromMe: false, id: 'SAID0001', addressingMode: 'pn' };
+    const messageStore = createBoundedMessageStore(8);
+    const quotedMediaCache = createQuotedMediaCache(8);
+    messageStore.remember({ key: textKey, message: live({ conversation: 'chego às 10', messageContextInfo: { messageSecret: cardSecret } }) });
+    quotedMediaCache.remember(contactPn, 'SAID0001', { body: 'chego às 10', hasMedia: false, mediaType: '', mediaUrls: [], senderId: contactPn, fromMe: false });
+    const editKey = { ...textKey, id: 'EDIT0003' };
+    const edited = { conversation: 'chego às 11' };
+    const sealed = seal({ secret: cardSecret, targetId: 'SAID0001', origSender: contactPn, editor: contactPn, plaintext: editPlaintext('SAID0001', ownPn, edited) });
+    const out = await handle(secretStanza({ key: editKey, targetKey: { remoteJid: ownPn, fromMe: true, id: 'SAID0001' }, sealed }), { messageStore, quotedMediaCache });
+    assert.deepEqual(out.attempt.tried, [{ origSender: contactPn, editor: contactPn, source: 'whatsmeow' }]);
+    assert.equal(out.event.body, 'chego às 11');
+    assert.equal(out.event.editedMessageId, 'SAID0001');
+    assert.equal(out.event.editAuthorVerified, true);
+    assert.equal(messageStore.get('SAID0001').message.conversation, 'chego às 11');
+    assert.equal(quotedMediaCache.get(contactPn, 'SAID0001').body, 'chego às 11');
+    // The readable form of this edit gives the same event.
+    const other = createBoundedMessageStore(8);
+    other.remember({ key: textKey, message: live({ conversation: 'chego às 10' }) });
+    const readable = await handle({
+      key: editKey, pushName: 'Guide', messageTimestamp: 1794787300,
+      message: live({ protocolMessage: { key: { remoteJid: ownPn, fromMe: true, id: 'SAID0001' }, type: 14, editedMessage: edited } }),
+    }, { messageStore: other, quotedMediaCache: createQuotedMediaCache(8) });
+    assert.deepEqual(out.event, readable.event);
+    console.log('  ✓ secret edits: a text edit in a phone-addressed chat decrypts the same way');
+  }
+
+  // -- the same person under two ids: the order of the alternates -------------
+  {
+    // (original sender, edit sender) the sending client may have used, the
+    // stanza arriving @lid-addressed with the phone id beside it.
+    const sourceOf = async (origSender, editor, { cardKey, alternateId, key = lidDmKey } = {}) => {
+      const s = holdingCard(cardKey);
+      const out = await handle(secretStanza({ key, targetKey, sealed: sealedCaption(origSender, editor) }), { ...s, alternateId });
+      return { out, s };
+    };
+    // whatsmeow's second try: the original arrived under the phone id (its
+    // secret was "stored" under it), the edit under the @lid.
+    const pnCard = { remoteJid: contactPn, fromMe: false, id: 'CARD0001', addressingMode: 'pn' };
+    let { out } = await sourceOf(contactPn, contactLid, { cardKey: pnCard, key: { remoteJid: contactLid, fromMe: false, id: 'EDIT0001', addressingMode: 'lid' } });
+    assert.deepEqual(out.attempt.tried, [
+      { origSender: contactLid, editor: contactLid, source: 'whatsmeow' },
+      { origSender: contactPn, editor: contactLid, source: 'whatsmeow_stored' },
+    ]);
+    assert.equal(out.event.body, newCaption);
+    assert.equal(out.event.editAuthorVerified, true, 'a phone id and its @lid are one author');
+    // Beyond whatsmeow: both ids in the form the stanza did not use.
+    ({ out } = await sourceOf(contactPn, contactPn));
+    assert.deepEqual(out.attempt.tried, [
+      { origSender: contactLid, editor: contactLid, source: 'whatsmeow' },
+      { origSender: contactPn, editor: contactPn, source: 'alternate' },
+    ]);
+    assert.equal(out.event.body, newCaption);
+    // ...and the mixed pairs last: four combinations for two ids, no more.
+    ({ out } = await sourceOf(contactLid, contactPn));
+    assert.deepEqual(out.attempt.tried.map(t => `${t.origSender.split('@')[1]}/${t.editor.split('@')[1]}:${t.source}`), [
+      'lid/lid:whatsmeow', 's.whatsapp.net/s.whatsapp.net:alternate', 's.whatsapp.net/lid:alternate', 'lid/s.whatsapp.net:alternate',
+    ]);
+    assert.equal(out.event.body, newCaption);
+    // A phone id neither stanza carries comes from the mapping files, and
+    // they are read only once everything the stanzas carry has failed.
+    const bareLidKey = { remoteJid: contactLid, fromMe: false, id: 'EDIT0001', addressingMode: 'lid' };
+    const bareCard = { remoteJid: contactLid, fromMe: false, id: 'CARD0001', addressingMode: 'lid' };
+    const asked = [];
+    const alternateId = (id) => { asked.push(id); return id === contactLid ? contactPn : ''; };
+    ({ out } = await sourceOf(contactLid, contactLid, { cardKey: bareCard, key: bareLidKey, alternateId }));
+    assert.equal(out.attempt.ok, true);
+    assert.deepEqual(asked, [], 'not asked when the ids as received work');
+    ({ out } = await sourceOf(contactPn, contactPn, { cardKey: bareCard, key: bareLidKey, alternateId }));
+    assert.deepEqual(asked, [contactLid, contactLid]);
+    assert.deepEqual(out.attempt.tried, [
+      { origSender: contactLid, editor: contactLid, source: 'whatsmeow' },
+      { origSender: contactPn, editor: contactPn, source: 'mapped' },
+    ]);
+    assert.equal(out.event.body, newCaption);
+    let s;
+    ({ out, s } = await sourceOf(contactPn, contactPn, { cardKey: bareCard, key: bareLidKey }));
+    assert.equal(out.attempt.reason, 'auth_failed', 'without a mapping that id is simply not known');
+    assert.equal(out.event.editUnreadable, true);
+    untouched(s);
+    // A mapping that throws or answers nonsense adds nothing.
+    ({ out } = await sourceOf(contactPn, contactPn, { cardKey: bareCard, key: bareLidKey, alternateId: () => { throw new Error('disk'); } }));
+    assert.equal(out.attempt.reason, 'auth_failed');
+    ({ out } = await sourceOf(contactPn, contactPn, { cardKey: bareCard, key: bareLidKey, alternateId: () => '120363001234567890@g.us' }));
+    assert.deepEqual(out.attempt.tried, [{ origSender: contactLid, editor: contactLid, source: 'whatsmeow' }]);
+    console.log('  ✓ secret edits: whatsmeow\'s two tries first, then the other id of each side, same form before mixed, mapping last');
+  }
+
+  // -- our own edit, made on the phone ----------------------------------------
+  {
+    const ownCard = { remoteJid: contactLid, fromMe: true, id: 'CARD0001', addressingMode: 'lid' };
+    const ownEditKey = { remoteJid: contactLid, fromMe: true, id: 'EDIT0001', addressingMode: 'lid' };
+    const ownTarget = { remoteJid: contactLid, fromMe: true, id: 'CARD0001' };
+    // The chat as the sender sees it is, for our own edit, the contact's.
+    const ownSealed = (origSender, editor, chat = contactLid) => sealedCaption(origSender, editor, cardSecret, captionEdit, chat);
+    const s = holdingCard(ownCard);
+    let out = await handle(secretStanza({ key: ownEditKey, targetKey: ownTarget, sealed: ownSealed(ownHidden, ownHidden) }), s);
+    assert.deepEqual(out.attempt.tried, [{ origSender: ownHidden, editor: ownHidden, source: 'whatsmeow' }], 'our ids enter the key without the device');
+    assert.equal(out.event.body, newCaption);
+    assert.equal(out.event.editAuthorVerified, true);
+    assert.equal(s.messageStore.get('CARD0001').message.imageMessage.caption, newCaption);
+    // A phone-addressed stanza starts from our phone id instead.
+    const t = holdingCard({ ...ownCard, remoteJid: contactPn, addressingMode: 'pn' });
+    out = await handle(secretStanza({
+      key: { remoteJid: contactPn, fromMe: true, id: 'EDIT0001', addressingMode: 'pn' },
+      targetKey: { ...ownTarget, remoteJid: contactPn }, sealed: ownSealed(ownPn, ownPn, contactPn),
+    }), t);
+    assert.equal(out.event.editAuthorVerified, true);
+    assert.deepEqual(out.attempt.tried, [{ origSender: ownPn, editor: ownPn, source: 'whatsmeow' }]);
+    // The other of our two ids is one alternate away.
+    const u = holdingCard(ownCard);
+    out = await handle(secretStanza({ key: ownEditKey, targetKey: ownTarget, sealed: ownSealed(ownPn, ownPn) }), u);
+    assert.deepEqual(out.attempt.tried.map(x => x.source), ['whatsmeow', 'alternate']);
+    assert.equal(out.event.body, newCaption);
+    console.log('  ✓ secret edits: our own edit is derived from our own id, in the form the stanza was addressed with');
+  }
+
+  // -- a group: the author check still decides ---------------------------------
+  {
+    const group = '120363001234567890@g.us';
+    const bobLid = '222333444555666@lid';
+    const bobPn = '5511988880000@s.whatsapp.net';
+    const malloryLid = '333444555666777@lid';
+    const groupCard = { remoteJid: group, participant: bobLid, participantAlt: bobPn, fromMe: false, id: 'CARD0001', addressingMode: 'lid' };
+    const groupTarget = { remoteJid: group, fromMe: true, id: 'CARD0001' };
+    const groupEdit = (who, sealed) => secretStanza({
+      key: { remoteJid: group, participant: who, fromMe: false, id: 'EDIT0001', addressingMode: 'lid' }, targetKey: groupTarget, sealed,
+    });
+    const sealedBy = (origSender, editor, edited = captionEdit) => seal({
+      secret: cardSecret, targetId: 'CARD0001', origSender, editor, plaintext: editPlaintext('CARD0001', group, edited),
+    });
+    // The author edits: decrypted, verified, applied.
+    const s = holdingCard(groupCard);
+    let out = await handle(groupEdit(bobLid, sealedBy(bobLid, bobLid)), s);
+    assert.deepEqual(out.attempt.tried, [{ origSender: bobLid, editor: bobLid, source: 'whatsmeow' }]);
+    assert.equal(out.event.body, newCaption);
+    assert.equal(out.event.editAuthorVerified, true);
+    assert.equal(out.event.isGroup, true);
+    assert.equal(s.messageStore.get('CARD0001').message.imageMessage.caption, newCaption);
+    // Every member holds the card's secret. Mallory encrypts an "edit" of
+    // Bob's card with her own id on both sides, exactly as step 1 derives it:
+    // it DECRYPTS. It is refused all the same, as the readable form is.
+    const forged = { imageMessage: { caption: 'Horário: *23:00 às 23:30*' } };
+    const t = holdingCard(groupCard);
+    out = await handle(groupEdit(malloryLid, sealedBy(malloryLid, malloryLid, forged)), t);
+    assert.equal(out.attempt.ok, true, 'decryption alone says nothing about who may edit');
+    assert.equal(out.refused, 'other_author');
+    assert.equal(out.event, undefined, 'neither applied nor delivered');
+    untouched(t);
+    // The same holds when she guesses Bob's id for the original sender.
+    out = await handle(groupEdit(malloryLid, sealedBy(bobLid, malloryLid, forged)), t);
+    assert.equal(out.attempt.ok, true);
+    assert.equal(out.refused, 'other_author');
+    untouched(t);
+    // An edit she cannot even encrypt properly is refused too, not delivered
+    // as "unreadable": the envelope alone says whose message it claims.
+    out = await handle(groupEdit(malloryLid, { encPayload: randomBytes(64), encIv: randomBytes(12) }), t);
+    assert.equal(out.attempt.reason, 'auth_failed');
+    assert.equal(out.refused, 'other_author');
+    untouched(t);
+    // From a direct chat, naming a message of another chat by id.
+    out = await handle(secretStanza({
+      key: { remoteJid: malloryLid, fromMe: false, id: 'EDIT0009', addressingMode: 'lid' },
+      targetKey: { remoteJid: ownHidden, fromMe: true, id: 'CARD0001' },
+      sealed: seal({ secret: cardSecret, targetId: 'CARD0001', origSender: malloryLid, editor: malloryLid, plaintext: editPlaintext('CARD0001', ownHidden, forged) }),
+    }), t);
+    assert.equal(out.attempt.ok, true);
+    assert.equal(out.refused, 'other_chat');
+    untouched(t);
+    console.log('  ✓ secret edits: an edit that decrypts but is not its author\'s is refused as before, in a group and across chats');
+  }
+
+  // -- an edit that cannot be read ----------------------------------------------
+  {
+    const unreadable = async (stanza, s, reason, verified) => {
+      const out = await handle(stanza, s);
+      assert.equal(out.attempt.ok, false);
+      assert.equal(out.attempt.reason, reason);
+      assert.ok(out.attempt.tried.length <= SECRET_EDIT_MAX_CANDIDATES);
+      const { event } = out;
+      assert.ok(event, `${reason}: delivered`);
+      assert.equal(event.isEdit, true);
+      assert.equal(event.editedMessageId, 'CARD0001');
+      assert.equal(event.editUnreadable, true);
+      assert.equal(event.body, '');
+      assert.equal(event.hasMedia, false);
+      assert.deepEqual(event.mediaUrls, []);
+      assert.equal(event.nativeType, 'secretEncryptedMessage');
+      assert.equal(event.messageId, stanza.key.id);
+      assert.equal(event.editAuthorVerified, verified, `${reason}: the flag the readable form would carry`);
+      assert.equal(event.observe_only, true, 'to the hooks and nothing else');
+      if (s.card) untouched(s);
+      assert.equal(s.messageStore.get(stanza.key.id), null, 'and it is not a message of its own');
+      return out;
+    };
+    const good = () => sealedCaption(contactLid, contactLid);
+    const stanzaOf = (sealed, key = lidDmKey) => secretStanza({ key, targetKey, sealed });
+
+    // The card's secret is not the one the edit was encrypted under.
+    await unreadable(stanzaOf(good()), holdingCard(undefined, Buffer.alloc(32, 9)), 'auth_failed', true);
+    // One bit of the payload, of the tag, or of the IV changed on the way.
+    for (const tamper of [
+      (x) => { x.encPayload[3] ^= 1; },
+      (x) => { x.encPayload[x.encPayload.length - 1] ^= 1; },
+      (x) => { x.encIv[0] ^= 1; },
+    ]) {
+      const sealed = good();
+      tamper(sealed);
+      const out = await unreadable(stanzaOf(sealed), holdingCard(), 'auth_failed', true);
+      assert.equal(out.attempt.tried.length, 4, 'every id the stanzas carry, then it stops');
+    }
+    // The card is not held (a restart, or too long ago): nothing to compare
+    // the author with either, so it is flagged as the readable form is.
+    const empty = { messageStore: createBoundedMessageStore(8), quotedMediaCache: createQuotedMediaCache(8) };
+    const gone = await unreadable(stanzaOf(good()), empty, 'unknown_original', false);
+    assert.deepEqual(gone.attempt.tried, []);
+    assert.equal(empty.quotedMediaCache.get(contactLid, 'CARD0001'), null, 'no cache entry is created');
+    // The card is held and never carried a secret, or carries a broken one.
+    await unreadable(stanzaOf(good()), holdingCard(undefined, null), 'no_message_secret', true);
+    await unreadable(stanzaOf(good()), holdingCard(undefined, Buffer.alloc(31, 7)), 'bad_message_secret', true);
+    // Fields that cannot be what they claim.
+    await unreadable(stanzaOf({ ...good(), encIv: randomBytes(11) }), holdingCard(), 'malformed', true);
+    await unreadable(stanzaOf({ ...good(), encIv: Buffer.alloc(0) }), holdingCard(), 'malformed', true);
+    await unreadable(stanzaOf({ ...good(), encPayload: randomBytes(15) }), holdingCard(), 'malformed', true);
+    await unreadable(stanzaOf({ ...good(), encPayload: Buffer.alloc(0) }), holdingCard(), 'malformed', true);
+    // It decrypts, and is not an edit of this card.
+    const sealPlain = (plaintext) => seal({ secret: cardSecret, targetId: 'CARD0001', origSender: contactLid, editor: contactLid, plaintext });
+    let out = await unreadable(stanzaOf(sealPlain(proto.Message.encode({ conversation: 'not an edit' }).finish())), holdingCard(), 'not_an_edit', true);
+    assert.deepEqual(out.attempt.decryptedKeys, ['conversation']);
+    assert.equal(out.attempt.used, 0);
+    // (a protocolMessage of another kind naming the card, or an edit with no content, included)
+    const revoke = proto.Message.encode({ protocolMessage: { key: { remoteJid: ownHidden, fromMe: true, id: 'CARD0001' }, type: 0 } }).finish();
+    await unreadable(stanzaOf(sealPlain(revoke)), holdingCard(), 'not_an_edit', true);
+    const hollow = proto.Message.encode({ protocolMessage: { key: { remoteJid: ownHidden, fromMe: true, id: 'CARD0001' }, type: 14 } }).finish();
+    await unreadable(stanzaOf(sealPlain(hollow)), holdingCard(), 'not_an_edit', true);
+    out = await unreadable(stanzaOf(sealPlain(editPlaintext('ANOTHER1', ownHidden, captionEdit))), holdingCard(), 'target_mismatch', true);
+    assert.deepEqual(out.attempt.decryptedKeys, ['protocolMessage']);
+    await unreadable(stanzaOf(sealPlain(Buffer.from([0xff, 0xff, 0xff]))), holdingCard(), 'undecodable', true);
+    // Ids piled into both keys and a talkative mapping cannot turn the tries
+    // into a search: eight combinations, each once, and it stops.
+    out = decryptSecretMessageEdit({
+      msg: stanzaOf(good(), { remoteJid: contactLid, remoteJidAlt: contactPn, participantAlt: '111222333444555@hosted.lid', fromMe: false, id: 'EDIT0001' }),
+      original: {
+        key: { remoteJid: '444555666777888@lid', remoteJidAlt: '5511966660000@s.whatsapp.net', participantAlt: '5511966660000@hosted', fromMe: false, id: 'CARD0001' },
+        message: live({ conversation: 'x', messageContextInfo: { messageSecret: Buffer.alloc(32, 9) } }),
+      },
+      ownId, ownLid, decodeMessage,
+      alternateId: (id) => `${id.split('@')[0]}9@lid`,
+    });
+    assert.equal(out.reason, 'auth_failed');
+    assert.equal(SECRET_EDIT_MAX_CANDIDATES, 8);
+    assert.equal(out.tried.length, 8);
+    assert.equal(new Set(out.tried.map(t => `${t.origSender}|${t.editor}`)).size, 8);
+    assert.deepEqual(out.tried.slice(0, 2).map(t => t.source), ['whatsmeow', 'whatsmeow_stored']);
+    // A stanza that names no person as its sender.
+    out = decryptSecretMessageEdit({
+      msg: stanzaOf(good(), { remoteJid: '120363001234567890@newsletter', fromMe: false, id: 'EDIT0001' }),
+      original: holdingCard().card, ownId, ownLid, decodeMessage,
+    });
+    assert.equal(out.reason, 'no_sender');
+
+    // An inner edit that names no message is an edit of the envelope's.
+    const nameless = proto.Message.encode({ protocolMessage: { type: 14, editedMessage: captionEdit } }).finish();
+    const s = holdingCard();
+    out = await handle(stanzaOf(sealPlain(nameless)), s);
+    assert.equal(out.event.body, newCaption);
+    assert.equal(out.event.editedMessageId, 'CARD0001');
+    assert.equal(out.event.editAuthorVerified, true);
+    assert.equal(s.messageStore.get('CARD0001').message.imageMessage.caption, newCaption);
+
+    // The unreadable descriptor can never be applied, whoever calls.
+    const t = holdingCard();
+    const descriptor = getIncomingEdit(stanzaOf(good()));
+    assert.deepEqual(descriptor, { targetId: 'CARD0001', targetChat: ownHidden, text: '', content: {}, unreadable: true });
+    assert.equal(applyMessageEdit(t.card, descriptor), t.card);
+    assert.deepEqual(applyIncomingEdit({ edit: descriptor, editMsg: stanzaOf(good()), chatId: contactLid, ownIds: botIds, sameIdentity, ...t }), { ok: true });
+    untouched(t);
+    console.log('  ✓ secret edits: wrong secret, tampering, no original, no secret, bad fields: one unreadable edit event, nothing applied');
+  }
+
+  // -- secret-encrypted messages of another kind -------------------------------
+  {
+    // EVENT_EDIT 1, POLL_EDIT 4, POLL_ADD_OPTION 5 (the last two unknown to
+    // this Baileys' proto, so they arrive as bare numbers), and none at all.
+    for (const secretEncType of [1, 4, 5, 0, undefined]) {
+      const s = holdingCard();
+      const stanza = secretStanza({ key: lidDmKey, targetKey, sealed: sealedCaption(contactLid, contactLid), ...(secretEncType === undefined ? { secretEncType: null } : { secretEncType }) });
+      assert.equal(getSecretMessageEdit(stanza), null);
+      assert.equal(getIncomingEdit(stanza), null);
+      assert.equal(decryptSecretMessageEdit({ msg: stanza, original: s.card, ownId, ownLid, decodeMessage }).reason, 'not_message_edit');
+      const out = await handle(stanza, s);
+      assert.equal(out.attempt, null, 'not even attempted');
+      assert.equal(out.dropped, 'empty', 'dropped as it always was');
+      for (const field of ['isEdit', 'editedMessageId', 'editUnreadable', 'editAuthorVerified', 'observe_only']) {
+        assert.equal(field in out.event, false, field);
+      }
+      assert.equal(out.event.body, '');
+      assert.equal(out.event.nativeType, '');
+      untouched(s);
+    }
+    // By name, as a JSON dump of a message carries the enum.
+    const named = secretStanza({ key: lidDmKey, targetKey, sealed: sealedCaption(contactLid, contactLid) });
+    const dumped = { ...named, message: JSON.parse(JSON.stringify(named.message)) };
+    assert.equal(dumped.message.secretEncryptedMessage.secretEncType, 'MESSAGE_EDIT');
+    assert.equal(typeof dumped.message.secretEncryptedMessage.encPayload, 'string');
+    assert.equal(getSecretMessageEdit(dumped).targetId, 'CARD0001');
+    assert.equal(getMessageEdit(decryptSecretMessageEdit({ msg: dumped, original: holdingCard().card, ownId, ownLid, decodeMessage }).message).text, newCaption);
+    // One that names no message is not an edit of anything.
+    assert.equal(getSecretMessageEdit(secretStanza({ key: lidDmKey, targetKey: { remoteJid: ownHidden, fromMe: true }, sealed: sealedCaption(contactLid, contactLid) })), null);
+    // Inside a disappearing-messages envelope it is found all the same.
+    const wrapped = { ...named, message: { ephemeralMessage: { message: named.message } } };
+    assert.equal(getSecretMessageEdit(wrapped).targetId, 'CARD0001');
+    assert.equal(getMessageEdit(decryptSecretMessageEdit({ msg: wrapped, original: holdingCard().card, ownId, ownLid, decodeMessage }).message).text, newCaption);
+    console.log('  ✓ secret edits: an event or poll edit, or one with no type, is left exactly as it was');
+  }
+
+  // -- the debug capture ---------------------------------------------------------
+  {
+    const dir = mkdtempSync(path.join(tmpdir(), 'hermes-wa-secret-edit-'));
+    const file = path.join(dir, 'secret-edit-debug.jsonl');
+    const linesOf = () => readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    // An edit encrypted with ids the bridge has no way to know.
+    const strangerPn = '5511977770000@s.whatsapp.net';
+    const failing = () => secretStanza({ key: lidDmKey, targetKey, sealed: sealedCaption(strangerPn, strangerPn) });
+
+    // Off (normal operation): nothing is written, whatever fails.
+    let out = await handle(failing(), { ...holdingCard(), debug: { enabled: false, file } });
+    assert.equal(out.event.editUnreadable, true);
+    assert.equal(existsSync(file), false);
+    assert.equal(appendSecretEditCapture({ enabled: false, file, record: { a: 1 } }), false);
+    assert.equal(appendSecretEditCapture({ file, record: { a: 1 } }), false);
+    assert.equal(existsSync(file), false);
+    // An edit that decrypts is never captured, debug or not.
+    out = await handle(secretStanza({ key: lidDmKey, targetKey, sealed: sealedCaption(contactLid, contactLid) }), { ...holdingCard(), debug: { enabled: true, file } });
+    assert.equal(out.event.body, newCaption);
+    assert.equal(existsSync(file), false);
+
+    // On, and it fails: one line, readable by its owner only.
+    const stanza = failing();
+    const s = holdingCard();
+    out = await handle(stanza, { ...s, debug: { enabled: true, file } });
+    assert.equal(out.attempt.reason, 'auth_failed');
+    assert.equal(linesOf().length, 1);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    const record = JSON.parse(linesOf()[0]);
+    assert.deepEqual(Object.keys(record), [
+      'at', 'reason', 'key', 'messageTimestamp', 'messageKeys', 'contextInfoKeys', 'messageSecret', 'secretEncType',
+      'targetMessageKey', 'encPayload', 'encIv', 'original', 'own', 'tried',
+    ]);
+    assert.deepEqual(Object.keys(record.original), ['key', 'messageTimestamp', 'messageKeys', 'contextInfoKeys', 'messageSecret']);
+    assert.deepEqual(record.contextInfoKeys, ['messageSecret']);
+    assert.equal(record.messageSecret, Buffer.alloc(32, 0xee).toString('base64'), 'the edit stanza\'s own secret, should the scheme turn out to use it');
+    assert.deepEqual(record.original.contextInfoKeys, ['messageSecret']);
+    assert.equal(record.reason, 'auth_failed');
+    assert.deepEqual(record.key, lidDmKey, 'the incoming key, every field');
+    assert.deepEqual(record.messageKeys, ['messageContextInfo', 'secretEncryptedMessage']);
+    assert.equal(record.secretEncType, 2);
+    assert.deepEqual(record.targetMessageKey, targetKey);
+    assert.equal(record.encPayload, Buffer.from(stanza.message.secretEncryptedMessage.encPayload).toString('base64'));
+    assert.equal(record.encIv, Buffer.from(stanza.message.secretEncryptedMessage.encIv).toString('base64'));
+    assert.deepEqual(record.original.key, s.card.key);
+    assert.equal(record.original.messageSecret, cardSecret.toString('base64'));
+    assert.deepEqual(record.original.messageKeys, ['imageMessage', 'messageContextInfo']);
+    assert.deepEqual(record.own, { id: ownId, lid: ownLid });
+    assert.deepEqual(record.tried, out.attempt.tried);
+    assert.equal(record.tried.length, 4);
+    assert.equal(JSON.stringify(record).includes(cardImage.caption), false, 'no message text');
+    // It is enough to redo the derivation offline: rebuilt from the line alone
+    // (base64 text and all), the edit opens once the missing id is supplied.
+    const replay = decryptSecretMessageEdit({
+      msg: { key: record.key, message: { secretEncryptedMessage: { targetMessageKey: record.targetMessageKey, encPayload: record.encPayload, encIv: record.encIv, secretEncType: record.secretEncType } } },
+      original: { key: record.original.key, message: { messageContextInfo: { messageSecret: record.original.messageSecret } } },
+      ownId: record.own.id, ownLid: record.own.lid, decodeMessage,
+      alternateId: () => strangerPn,
+    });
+    assert.equal(replay.ok, true);
+    assert.equal(getMessageEdit(replay.message).text, newCaption);
+
+    // With no original held there is still a line, saying so.
+    out = await handle(failing(), { messageStore: createBoundedMessageStore(8), quotedMediaCache: createQuotedMediaCache(8), debug: { enabled: true, file } });
+    assert.equal(JSON.parse(linesOf()[1]).original, null);
+    // A card that came without a secret shows as exactly that.
+    const bare = path.join(dir, 'bare.jsonl');
+    await handle(failing(), { ...holdingCard(undefined, null), debug: { enabled: true, file: bare } });
+    const bareRecord = JSON.parse(readFileSync(bare, 'utf8'));
+    assert.equal(bareRecord.reason, 'no_message_secret');
+    assert.equal(bareRecord.original.messageSecret, null);
+    assert.deepEqual(bareRecord.original.contextInfoKeys, []);
+    assert.equal(JSON.parse(linesOf()[1]).reason, 'unknown_original');
+    // What decrypted to something unexpected says which combination opened it
+    // and the field names that came out.
+    const odd = seal({ secret: cardSecret, targetId: 'CARD0001', origSender: contactLid, editor: contactLid, plaintext: proto.Message.encode({ conversation: 'segredo' }).finish() });
+    await handle(secretStanza({ key: lidDmKey, targetKey, sealed: odd }), { ...holdingCard(), debug: { enabled: true, file } });
+    const oddRecord = JSON.parse(linesOf()[2]);
+    assert.equal(oddRecord.reason, 'not_an_edit');
+    assert.equal(oddRecord.used, 0);
+    assert.deepEqual(oddRecord.decryptedKeys, ['conversation']);
+    assert.equal(linesOf()[2].includes('segredo'), false);
+
+    // Never more than the cap, however many fail.
+    assert.equal(SECRET_EDIT_CAPTURE_LIMIT, 50);
+    for (let i = 0; i < 60; i++) {
+      await handle(failing(), { ...holdingCard(), debug: { enabled: true, file } });
+    }
+    assert.equal(linesOf().length, 50);
+    assert.equal(appendSecretEditCapture({ enabled: true, file, record: { a: 1 } }), false);
+    assert.equal(linesOf().length, 50);
+    // A file that was left readable by others is closed before it grows.
+    const loose = path.join(dir, 'loose.jsonl');
+    writeFileSync(loose, '{"old":1}\n', { mode: 0o644 });
+    chmodSync(loose, 0o644);
+    assert.equal(appendSecretEditCapture({ enabled: true, file: loose, record: { a: 1 }, limit: 2 }), true);
+    assert.equal(statSync(loose).mode & 0o777, 0o600);
+    assert.equal(appendSecretEditCapture({ enabled: true, file: loose, record: { a: 2 }, limit: 2 }), false);
+    // A capture that cannot be written never fails the message.
+    assert.equal(appendSecretEditCapture({ enabled: true, file: path.join(dir, 'missing', 'x.jsonl'), record: { a: 1 } }), false);
+    console.log('  ✓ secret edits: the debug capture is written only when switched on, 0600, at most 50 lines, enough to replay offline');
+  }
 }
 
 console.log('\n✅ All WhatsApp native bridge helper tests passed.');

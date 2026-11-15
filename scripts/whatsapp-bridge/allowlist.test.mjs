@@ -5,6 +5,7 @@ import path from 'node:path';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 
 import {
+  alternateWhatsAppId,
   expandWhatsAppIdentifiers,
   matchesAllowedSender,
   matchesInboundWhatsAppGroup,
@@ -28,6 +29,34 @@ test('expandWhatsAppIdentifiers resolves phone and lid aliases from session file
 
     const aliases = expandWhatsAppIdentifiers('267383306489914@lid', sessionDir);
     assert.deepEqual([...aliases].sort(), ['19175395595', '267383306489914']);
+  } finally {
+    rmSync(sessionDir, { recursive: true, force: true });
+  }
+});
+
+test('alternateWhatsAppId names the other id of a person, server included, from the session files', () => {
+  const sessionDir = mkdtempSync(path.join(os.tmpdir(), 'hermes-wa-allowlist-'));
+
+  try {
+    writeFileSync(path.join(sessionDir, 'lid-mapping-19175395595.json'), JSON.stringify('267383306489914'));
+    writeFileSync(path.join(sessionDir, 'lid-mapping-267383306489914_reverse.json'), JSON.stringify('19175395595'));
+
+    assert.equal(alternateWhatsAppId('267383306489914@lid', sessionDir), '19175395595@s.whatsapp.net');
+    assert.equal(alternateWhatsAppId('19175395595@s.whatsapp.net', sessionDir), '267383306489914@lid');
+    // A device suffix is not part of who someone is.
+    assert.equal(alternateWhatsAppId('267383306489914:12@lid', sessionDir), '19175395595@s.whatsapp.net');
+    // Each direction reads its own file: a phone number is never looked up as
+    // a lid, nor a lid as a phone number.
+    assert.equal(alternateWhatsAppId('267383306489914@s.whatsapp.net', sessionDir), '');
+    assert.equal(alternateWhatsAppId('19175395595@lid', sessionDir), '');
+    // No mapping, or not a person's id at all.
+    assert.equal(alternateWhatsAppId('5511999990000@s.whatsapp.net', sessionDir), '');
+    for (const notAPerson of ['120363001234567890@g.us', '19175395595', '../19175395595@lid', 'abc@lid', '', null, undefined]) {
+      assert.equal(alternateWhatsAppId(notAPerson, sessionDir), '');
+    }
+    // A mapping file that does not hold a number names nobody.
+    writeFileSync(path.join(sessionDir, 'lid-mapping-5511888880000.json'), JSON.stringify('not-a-lid'));
+    assert.equal(alternateWhatsAppId('5511888880000@s.whatsapp.net', sessionDir), '');
   } finally {
     rmSync(sessionDir, { recursive: true, force: true });
   }

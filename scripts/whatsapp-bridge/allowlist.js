@@ -63,6 +63,25 @@ export function expandWhatsAppIdentifiers(identifier, sessionDir) {
   return resolved;
 }
 
+/**
+ * A person's other id, server included: the @lid of a phone id or the phone id
+ * of a @lid, from the session's mapping files (`lid-mapping-<phone>.json`
+ * holds the lid, `lid-mapping-<lid>_reverse.json` the phone). '' when there is
+ * no mapping, or when `id` is not a person's id.
+ *
+ * expandWhatsAppIdentifiers answers "are these one person" with bare numbers;
+ * this answers "what is the other id", which a key derivation needs spelled
+ * out (see decryptSecretMessageEdit in bridge_helpers.js).
+ */
+export function alternateWhatsAppId(id, sessionDir) {
+  const match = /^(\d+)(?::\d+)?@(s\.whatsapp\.net|lid)$/.exec(String(id || '').trim());
+  if (!match) return '';
+  const [, user, server] = match;
+  const mapped = readMappingFile(sessionDir, user, server === 'lid' ? '_reverse' : '');
+  if (!mapped || !/^\d+$/.test(mapped)) return '';
+  return server === 'lid' ? `${mapped}@s.whatsapp.net` : `${mapped}@lid`;
+}
+
 export function matchesAllowedSender(senderId, senderAltId, allowedUsers, sessionDir) {
   // WhatsApp Multi-Device can expose a first-contact sender as an opaque LID
   // before it persists LID mapping files. Baileys supplies the same sender's

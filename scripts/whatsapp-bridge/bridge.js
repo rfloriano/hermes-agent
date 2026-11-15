@@ -19,7 +19,7 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser, proto } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
@@ -32,14 +32,16 @@ import { fileURLToPath } from 'url';
 import qrcode from 'qrcode-terminal';
 import { createInterface } from 'node:readline/promises';
 import { attachPasskeyFlow, loadPasskeySigner } from './passkey_socket.js';
-import { expandWhatsAppIdentifiers, matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, normalizeWhatsAppIdentifier, parseAllowedUsers } from './allowlist.js';
+import { alternateWhatsAppId, expandWhatsAppIdentifiers, matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, normalizeWhatsAppIdentifier, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { DisconnectAction, classifyDisconnect, decideReconnect } from './reconnect_policy.js';
 import {
   addMentions,
+  appendSecretEditCapture,
   applyIncomingEdit,
   buildPollPayload,
+  buildSecretEditCapture,
   createReconnectScheduler,
   createVersionResolver,
   installConsoleStamps,
@@ -47,10 +49,13 @@ import {
   buildTextSendPayload,
   createBoundedMessageStore,
   createQuotedMediaCache,
+  decryptSecretMessageEdit,
   deliveryStatusEvent,
   extractBridgeEvent,
+  getIncomingEdit,
   getMessageContent,
   getMessageEdit,
+  getSecretMessageEdit,
   inboundReadReceiptKeys,
   inferMediaType,
   mediaPayloadForFile,
@@ -393,6 +398,11 @@ function sameWhatsAppIdentity(a, b) {
   const other = normalizeWhatsAppIdentifier(b);
   return !!other && expandWhatsAppIdentifiers(a, SESSION_DIR).has(other);
 }
+
+// Where a secret-encrypted edit that would not decrypt is written down for
+// working on offline: beside the session, never inside it, and only while
+// WHATSAPP_DEBUG is on (it holds the edited message's secret).
+const SECRET_EDIT_DEBUG_FILE = path.resolve(SESSION_DIR, '..', 'secret-edit-debug.jsonl');
 
 const logger = pino({ level: 'warn' });
 
@@ -1034,8 +1044,13 @@ async function startSocket() {
       normalizeWhatsAppId(sock.user?.lid),
     ].filter(Boolean)));
 
-    for (const msg of messages) {
-      if (!msg.message) continue;
+    for (const received of messages) {
+      if (!received.message) continue;
+      // What every step below reads. It is the stanza as received, with one
+      // exception: a secret-encrypted edit that decrypts is replaced, past the
+      // gates, by the same stanza carrying the decrypted content, so both forms
+      // of an edit run the one code path from there on.
+      let msg = received;
 
       const chatId = msg.key.remoteJid;
       const senderId = msg.key.participant || chatId;
@@ -1288,6 +1303,50 @@ async function startSocket() {
         continue;
       }
 
+      // WhatsApp Web sends an edit encrypted under a key derived from the
+      // edited message's own secret, which this Baileys does not decrypt: the
+      // stanza had nothing readable in it and was dropped as "empty" below.
+      // Decrypted, it IS the protocolMessage edit of the older form, and is
+      // handled as one from here on, author check included (a decryption that
+      // succeeds proves nothing about who may edit: see the helper).
+      // When it cannot be decrypted it is still an edit of a named message:
+      // it is delivered as one that could not be read (editUnreadable), and
+      // applied to nothing.
+      const secretEdit = getSecretMessageEdit(msg);
+      if (secretEdit) {
+        const original = messageStore.get(secretEdit.targetId);
+        const attempt = decryptSecretMessageEdit({
+          msg,
+          original,
+          ownId: sock.user?.id,
+          ownLid: sock.user?.lid,
+          decodeMessage: (bytes) => proto.Message.decode(bytes),
+          // Read from the mapping files only once every id the two stanzas
+          // carry has failed.
+          alternateId: (id) => alternateWhatsAppId(id, SESSION_DIR),
+        });
+        const used = attempt.tried[attempt.used];
+        emitDebugEvent({
+          stage: 'secret_edit',
+          outcome: attempt.ok ? 'decrypted' : 'unreadable',
+          reason: attempt.ok ? '' : attempt.reason,
+          chatId: redactWhatsAppId(chatId),
+          messageId: msg.key.id,
+          candidates: attempt.tried.length,
+          // Which form of each id authenticated, never the ids themselves.
+          ...(used ? { source: used.source, forms: `${used.origSender.split('@')[1]}/${used.editor.split('@')[1]}` } : {}),
+        });
+        if (attempt.ok) {
+          msg = attempt.message;
+        } else if (WHATSAPP_DEBUG) {
+          appendSecretEditCapture({
+            enabled: WHATSAPP_DEBUG,
+            file: SECRET_EDIT_DEBUG_FILE,
+            record: buildSecretEditCapture({ msg, original, ownId: sock.user?.id, ownLid: sock.user?.lid, attempt }),
+          });
+        }
+      }
+
       const event = await extractBridgeEvent({
         msg,
         chatId,
@@ -1311,7 +1370,9 @@ async function startSocket() {
       // It is delivered to the hooks and to nothing else. Forwarded bare, an
       // edit in the owner's self-chat would run as a second prompt, and in bot
       // mode a contact could re-prompt the agent by editing an old message.
-      const edit = event.isEdit ? getMessageEdit(msg) : null;
+      // (A secret-encrypted edit is here either decrypted, and an ordinary
+      // edit, or `edit.unreadable`: same gates, same author check, no text.)
+      const edit = event.isEdit ? getIncomingEdit(msg) : null;
       if (edit) {
         // Hermes edits its own messages (a streamed reply is one message,
         // edited as it grows). Those are not news to anyone.
@@ -1332,7 +1393,8 @@ async function startSocket() {
         // A verified edit is applied here to the stored copy of the message it
         // changes and to that message's quote-cache entry, so a later reply
         // quotes what it says now. The edit itself is never stored: it is not
-        // a message to quote.
+        // a message to quote. An unreadable edit gets the verdict and changes
+        // nothing: there is no new text to apply.
         const verdict = applyIncomingEdit({
           edit,
           editMsg: msg,
@@ -1379,8 +1441,9 @@ async function startSocket() {
       }
 
       // Skip empty messages (but not a bare quote-reply whose own text/media
-      // is empty when the quoted message resolved to cached media).
-      if (!event.body && !event.hasMedia && !event.quotedMediaUrls.length) {
+      // is empty when the quoted message resolved to cached media, nor an edit
+      // that could not be read: its empty body is the news).
+      if (!event.body && !event.hasMedia && !event.quotedMediaUrls.length && !event.editUnreadable) {
         emitDebugEvent({
           stage: 'ignored',
           reason: 'empty',
